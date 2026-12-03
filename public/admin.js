@@ -1,0 +1,185 @@
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fa = (n) => Number(n).toLocaleString('fa-IR');
+const DAY = 86400, HOUR = 3600;
+
+function applyTheme(t) { document.documentElement.dataset.theme = t; try { localStorage.setItem('theme', t); } catch {} document.querySelectorAll('[data-theme-toggle]').forEach((b) => { b.textContent = t === 'dark' ? '☀' : '☾'; }); }
+(() => { let t; try { t = localStorage.getItem('theme'); } catch {} applyTheme(t || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')); document.addEventListener('click', (e) => { if (e.target.closest('[data-theme-toggle]')) applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); }); })();
+function toast(t) { const d = document.createElement('div'); d.className = 'toast'; d.textContent = t; $('toast').appendChild(d); setTimeout(() => d.remove(), 3000); }
+
+let serverOffset = 0;
+const nowSec = () => (Date.now() + serverOffset) / 1000;
+function fmtRemaining(sec) {
+  if (sec <= 0) return 'تمام شده';
+  const d = Math.floor(sec / DAY), h = Math.floor((sec % DAY) / HOUR), m = Math.floor((sec % HOUR) / 60);
+  if (d > 0) return `${fa(d)} روز${h ? ` و ${fa(h)} ساعت` : ''}`;
+  if (h > 0) return `${fa(h)} ساعت${m ? ` و ${fa(m)} دقیقه` : ''}`;
+  return `${fa(Math.max(1, m))} دقیقه`;
+}
+const fmtDate = (s) => (s ? new Date(s * 1000).toLocaleString('fa-IR', { dateStyle: 'short', timeStyle: 'short' }) : '—');
+const fmtDur = (s) => (s % DAY === 0 ? `${fa(s / DAY)} روز` : s % HOUR === 0 ? `${fa(s / HOUR)} ساعت` : `${fa(Math.round(s / DAY * 10) / 10)} روز`);
+
+let hideBoot = () => { $('boot').hidden = true; };
+async function api(path, method = 'GET', body) {
+  const r = await fetch('/api/admin/' + path, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  if (r.status === 401 && path !== 'login') showLogin();
+  return { ok: r.ok, status: r.status, ...j };
+}
+function showLogin() { hideBoot(); $('panel').hidden = true; $('login').hidden = false; setTimeout(() => $('pw').focus(), 50); }
+function showPanel() { hideBoot(); $('login').hidden = true; $('panel').hidden = false; }
+
+// ---------- tabs ----------
+$('tabs').addEventListener('click', (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  for (const x of $('tabs').children) x.classList.toggle('on', x === b);
+  for (const t of ['users', 'keys', 'settings']) $('t_' + t).hidden = t !== b.dataset.t;
+  if (b.dataset.t === 'keys') loadKeys(); if (b.dataset.t === 'settings') loadSettings(); if (b.dataset.t === 'users') loadUsers();
+});
+
+// ---------- modal ----------
+function modal(html, onMount) {
+  const root = $('modalRoot'); root.innerHTML = `<div class="modal"><div class="m">${html}</div></div>`;
+  const close = () => { root.innerHTML = ''; };
+  root.firstElementChild.addEventListener('mousedown', (e) => { if (e.target === root.firstElementChild) close(); });
+  onMount?.(root.firstElementChild, close);
+  return close;
+}
+const copyText = async (t) => { try { await navigator.clipboard.writeText(t); toast('کپی شد ✓'); } catch { toast('کپی نشد؛ دستی انتخاب کن'); } };
+
+// ---------- users ----------
+let users = [], filter = 'all', query = '';
+const STATUS_FA = { active: 'فعال', expired: 'منقضی', exhausted: 'سهمیه تمام', disabled: 'غیرفعال' };
+const randPass = () => { const al = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'; const r = crypto.getRandomValues(new Uint8Array(10)); return [...r].map((x) => al[x % al.length]).join(''); };
+// status is recomputed against "now" so a user that expired while the page was open shows correctly
+const stOf = (u) => (!u.enabled ? 'disabled' : u.expires_at <= nowSec() ? 'expired' : u.packs_used >= u.pack_limit ? 'exhausted' : 'active');
+
+async function loadUsers() {
+  const r = await api('users'); if (!r.ok) return;
+  users = r.users; serverOffset = r.now * 1000 - Date.now(); renderUsers();
+}
+function renderUsers() {
+  const cnt = { all: users.length, active: 0, expired: 0, exhausted: 0, disabled: 0 };
+  for (const u of users) cnt[stOf(u)]++;
+  $('sum').innerHTML = [['کل کاربران', cnt.all], ['فعال', cnt.active], ['منقضی', cnt.expired], ['سهمیه تمام / غیرفعال', cnt.exhausted + cnt.disabled]].map(([k, v]) => `<div class="sum"><div class="v">${fa(v)}</div><div class="k">${k}</div></div>`).join('');
+  for (const b of $('filters').querySelectorAll('.pill')) b.classList.toggle('on', b.dataset.f === filter);
+  const list = users.filter((u) => (filter === 'all' || stOf(u) === filter) && (!query || u.username.includes(query) || (u.note || '').toLowerCase().includes(query)));
+  if (!list.length) { $('ulist').className = 'empty'; $('ulist').textContent = users.length ? 'کاربری با این فیلتر پیدا نشد.' : 'هنوز کاربری نساخته‌ای. از فرم بالا اولین کاربر را بساز.'; return; }
+  $('ulist').className = '';
+  $('ulist').innerHTML = list.map((u) => {
+    const st = stOf(u), left = Math.max(0, u.expires_at - nowSec());
+    const tp = u.duration_sec ? Math.min(100, left / u.duration_sec * 100) : 0, pp = u.pack_limit ? Math.min(100, u.packs_used / u.pack_limit * 100) : 100;
+    return `<div class="ucard" data-id="${u.id}"><div class="h"><span class="av">${esc(u.username[0])}</span><b>${esc(u.username)}</b><span class="badge b-${st}">${STATUS_FA[st]}</span>${u.note ? `<span class="mut">${esc(u.note)}</span>` : ''}</div>
+      <div class="g"><div><div class="k"><span>زمان</span><span>${fmtRemaining(left)}</span></div><div class="bar ${left <= 0 ? 'bad' : tp < 15 ? 'warn' : ''}"><i style="width:${tp}%"></i></div><div class="mut">تا ${fmtDate(u.expires_at)} · طول اشتراک ${fmtDur(u.duration_sec)}</div></div>
+      <div><div class="k"><span>پک‌ها</span><span>${fa(u.packs_used)} از ${fa(u.pack_limit)}${u.in_progress ? ` (+${fa(u.in_progress)} در حال انجام)` : ''}</span></div><div class="bar ${pp >= 100 ? 'bad' : pp >= 80 ? 'warn' : ''}"><i style="width:${pp}%"></i></div><div class="mut">آخرین ورود: ${fmtDate(u.last_login)} · آخرین ساخت: ${fmtDate(u.last_used)}</div></div></div>
+      <div class="acts"><button class="sm" data-a="renew" data-id="${u.id}">🔄 تمدید (${fmtDur(u.duration_sec)} + صفر کردن مصرف)</button><button class="sec sm" data-a="edit" data-id="${u.id}">✏️ ویرایش</button><button class="sec sm" data-a="toggle" data-id="${u.id}">${u.enabled ? '⏸ غیرفعال' : '▶️ فعال'}</button><button class="bad sm" data-a="del" data-id="${u.id}">حذف</button></div></div>`;
+  }).join('');
+}
+$('filters').addEventListener('click', (e) => { const b = e.target.closest('.pill'); if (b) { filter = b.dataset.f; renderUsers(); } });
+$('u_search').addEventListener('input', (e) => { query = e.target.value.trim().toLowerCase(); renderUsers(); });
+setInterval(() => { if (!$('panel').hidden && !$('t_users').hidden && !$('modalRoot').innerHTML) renderUsers(); }, 30000);
+
+$('u_gen').onclick = () => { $('u_pass').value = randPass(); };
+function credsModal(username, password, title = 'کاربر ساخته شد ✓') {
+  const url = location.origin + '/';
+  const text = `آدرس: ${url}\nنام کاربری: ${username}\nرمز: ${password}`;
+  modal(`<h2>${esc(title)}</h2><p class="sub">این رمز فقط همین یک بار نمایش داده می‌شود؛ همین حالا برای کاربر بفرست.</p><div class="cred" style="margin-top:12px">${esc(text).replace(/\n/g, '<br>')}</div>
+    <div class="acts"><button id="cpy">کپی اطلاعات</button><button class="sec" id="cls">بستن</button></div>`, (el, close) => { el.querySelector('#cpy').onclick = () => copyText(text); el.querySelector('#cls').onclick = close; });
+}
+$('u_add').onclick = async () => {
+  const dur = Number($('u_dur').value) * Number($('u_unit').value);
+  const r = await api('users', 'POST', { username: $('u_name').value, password: $('u_pass').value, duration_sec: dur, pack_limit: Number($('u_limit').value), note: $('u_note').value });
+  $('u_msg').textContent = r.ok ? '' : (r.error || 'خطا');
+  if (!r.ok) return;
+  $('u_name').value = ''; $('u_pass').value = ''; $('u_note').value = '';
+  credsModal(r.username, r.password); loadUsers();
+};
+
+$('ulist').addEventListener('click', async (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  const id = b.dataset.id, u = users.find((x) => x.id === id); if (!u) return;
+  if (b.dataset.a === 'renew') { const r = await api(`users/${id}/renew`, 'POST'); toast(r.ok ? 'تمدید شد ✓' : (r.error || 'خطا')); loadUsers(); }
+  if (b.dataset.a === 'toggle') { await api('users/' + id, 'PUT', { enabled: !u.enabled }); toast(u.enabled ? 'غیرفعال شد' : 'فعال شد'); loadUsers(); }
+  if (b.dataset.a === 'del') { if (confirm(`کاربر «${u.username}» و همه‌ی کارهایش حذف شود؟`)) { await api('users/' + id, 'DELETE'); toast('حذف شد'); loadUsers(); } }
+  if (b.dataset.a === 'edit') editModal(u);
+});
+
+function editModal(u0) {
+  let u = u0, remDirty = false;
+  const close = modal(`<h2>ویرایش «${esc(u.username)}»</h2>
+    <div class="row"><div><label>تعداد پک مجاز</label><input id="e_limit" type="number" min="0" value="${u.pack_limit}"></div><div><label>پک‌های مصرف‌شده</label><input id="e_used" type="number" min="0" value="${u.packs_used}"></div></div>
+    <label>زمان باقی‌مانده (روز؛ عدد اعشاری هم می‌شود) — <span id="e_leftTxt"></span></label><input id="e_left" type="number" step="0.1" min="0">
+    <div class="quick" id="e_quick"><button class="sec sm" data-s="-2592000">−۳۰ روز</button><button class="sec sm" data-s="-604800">−۷ روز</button><button class="sec sm" data-s="-86400">−۱ روز</button><button class="sec sm" data-s="-3600">−۱ ساعت</button><button class="sec sm" data-s="3600">+۱ ساعت</button><button class="sec sm" data-s="86400">+۱ روز</button><button class="sec sm" data-s="604800">+۷ روز</button><button class="sec sm" data-s="2592000">+۳۰ روز</button></div>
+    <label>طول اشتراک برای «تمدید» (روز)</label><input id="e_dur" type="number" step="0.1" min="0.05" value="${Math.round(u.duration_sec / DAY * 100) / 100}">
+    <label>رمز جدید (خالی = بدون تغییر)</label><div class="pw"><input id="e_pass" type="text" dir="ltr" placeholder="بدون تغییر"><button type="button" class="sec sm" id="e_gen">ساخت رمز</button></div>
+    <label>یادداشت</label><input id="e_note" type="text" value="${esc(u.note)}">
+    <div class="acts"><button id="e_save">ذخیره</button><button class="sec" id="e_close">بستن</button><span id="e_msg" class="mut"></span></div>`, (el, close) => {
+    const left = () => Math.max(0, u.expires_at - nowSec());
+    const sync = () => { el.querySelector('#e_leftTxt').textContent = fmtRemaining(left()); if (!remDirty) el.querySelector('#e_left').value = Math.round(left() / DAY * 100) / 100; };
+    sync();
+    el.querySelector('#e_left').oninput = () => { remDirty = true; };
+    el.querySelector('#e_gen').onclick = () => { el.querySelector('#e_pass').value = randPass(); };
+    el.querySelector('#e_close').onclick = () => { close(); loadUsers(); };
+    el.querySelector('#e_quick').onclick = async (e) => {
+      const b = e.target.closest('button'); if (!b) return;
+      const r = await api('users/' + u.id, 'PUT', { add_seconds: Number(b.dataset.s) });
+      if (r.ok) { u = r.user; remDirty = false; sync(); toast('زمان تغییر کرد ✓'); }
+    };
+    el.querySelector('#e_save').onclick = async () => {
+      const body = { pack_limit: Number(el.querySelector('#e_limit').value), packs_used: Number(el.querySelector('#e_used').value), duration_sec: Math.round(Number(el.querySelector('#e_dur').value) * DAY), note: el.querySelector('#e_note').value };
+      if (remDirty) body.set_remaining_sec = Math.round(Number(el.querySelector('#e_left').value) * DAY);
+      const np = el.querySelector('#e_pass').value.trim(); if (np) body.password = np;
+      const r = await api('users/' + u.id, 'PUT', body);
+      if (!r.ok) { el.querySelector('#e_msg').textContent = r.error || 'خطا'; return; }
+      close(); loadUsers();
+      if (r.password) credsModal(u.username, r.password, 'رمز جدید ثبت شد ✓'); else toast('ذخیره شد ✓');
+    };
+  });
+}
+
+// ---------- API keys ----------
+async function loadKeys() {
+  const r = await api('keys'); if (!r.ok) return;
+  if (!r.keys.length) { $('keys').className = 'empty'; $('keys').textContent = 'هنوز کلیدی اضافه نشده.'; return; }
+  $('keys').className = '';
+  $('keys').innerHTML = r.keys.map((k) => {
+    const cool = k.cooldown_until > r.now ? `استراحت ${Math.ceil((k.cooldown_until - r.now) / 60)}د` : '';
+    return `<div class="ucard"><div class="h"><b>${esc(k.label)}</b><span class="badge ${k.enabled ? 'b-active' : 'b-disabled'}">${k.enabled ? 'فعال' : 'خاموش'}</span>${cool ? `<span class="badge b-waiting_keys">${cool}</span>` : ''}<span class="mut" dir="ltr">${esc(k.provider)} · ${esc(k.model)} · …${esc(k.key_tail)}</span></div>
+      <div class="mut" style="margin-top:6px">اولویت ${k.priority} · موفق ${k.ok} · خطا ${k.fail}</div>${k.last_error ? `<div class="err">${esc(k.last_error)}</div>` : ''}
+      <div class="acts"><button class="sec sm" data-a="test" data-id="${k.id}">تست</button><button class="sec sm" data-a="toggle" data-id="${k.id}" data-en="${k.enabled}">${k.enabled ? 'خاموش' : 'روشن'}</button><button class="sec sm" data-a="key" data-id="${k.id}">کلید جدید</button><button class="bad sm" data-a="del" data-id="${k.id}">حذف</button></div></div>`;
+  }).join('');
+}
+$('keys').addEventListener('click', async (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  const id = b.dataset.id, a = b.dataset.a;
+  if (a === 'test') { b.textContent = '...'; const r = await api(`keys/${id}/test`, 'POST'); alert(r.ok ? 'کلید کار می‌کند ✓' : 'خطا: ' + r.error); }
+  if (a === 'toggle') await api('keys/' + id, 'PUT', { enabled: b.dataset.en !== '1' });
+  if (a === 'key') { const k = prompt('کلید API جدید:'); if (k) await api('keys/' + id, 'PUT', { key: k }); }
+  if (a === 'del' && confirm('حذف شود؟')) await api('keys/' + id, 'DELETE');
+  loadKeys();
+});
+$('addBtn').onclick = async () => {
+  const r = await api('keys', 'POST', { label: $('k_label').value, provider: $('k_provider').value, model: $('k_model').value, base_url: $('k_base').value, key: $('k_key').value, priority: Number($('k_prio').value) });
+  $('amsg').textContent = r.ok ? 'اضافه شد ✓' : (r.error || 'خطا');
+  if (r.ok) { $('k_key').value = ''; loadKeys(); }
+};
+
+// ---------- settings ----------
+async function loadSettings() {
+  const r = await api('settings'); if (!r.ok) return;
+  $('maxday').value = r.max_jobs_per_day; $('s_tgid').value = r.telegram_id || ''; $('s_tglink').value = r.telegram_link || '';
+}
+$('saveTg').onclick = async () => {
+  const r = await api('settings', 'POST', { telegram_id: $('s_tgid').value, telegram_link: $('s_tglink').value });
+  $('tgmsg').textContent = r.ok ? 'ذخیره شد ✓' : (r.error || 'خطا'); if (r.ok) loadSettings();
+};
+$('saveSet').onclick = async () => { const r = await api('settings', 'POST', { max_jobs_per_day: Number($('maxday').value) }); $('setmsg').textContent = r.ok ? 'ذخیره شد ✓' : (r.error || 'خطا'); };
+$('logout').onclick = async () => { await api('logout', 'POST'); location.reload(); };
+
+// ---------- login ----------
+$('loginForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const r = await api('login', 'POST', { password: $('pw').value });
+  if (r.ok) { showPanel(); loadUsers(); } else $('lmsg').textContent = r.status === 429 ? 'تلاش‌های زیاد؛ کمی بعد' : 'رمز اشتباه است';
+});
+(async () => { const r = await api('settings'); if (r.ok) { showPanel(); loadUsers(); } else showLogin(); })();

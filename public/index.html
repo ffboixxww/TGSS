@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>ایموجی‌ساز</title><meta name="theme-color" content="#6366f1"><link rel="stylesheet" href="style.css"></head>
+<body>
+<div id="boot" class="boot"><div class="spinner"></div></div>
+
+<!-- ورود -->
+<main id="loginView" class="login" hidden>
+  <button class="sec sm themebtn" data-theme-toggle title="تغییر تم">☾</button>
+  <form class="box" id="loginForm" autocomplete="on">
+    <div class="mark"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4z"/></svg></div>
+    <h1>ورود به پنل ایموجی‌ساز</h1>
+    <p class="sub">نام کاربری و رمزی که به تو داده شده را وارد کن</p>
+    <label for="lu">نام کاربری</label><input id="lu" type="text" dir="ltr" autocomplete="username" autocapitalize="none" spellcheck="false">
+    <label for="lp">رمز عبور</label><div class="pw"><input id="lp" type="password" dir="ltr" autocomplete="current-password"><button type="button" class="sec sm" id="lpToggle">نمایش</button></div>
+    <div id="lerr" class="err" style="margin-top:8px"></div>
+    <button class="main" id="lbtn" type="submit">ورود</button>
+    <div class="buy" id="buy" hidden>
+      <div>اشتراک نداری؟ برای خرید به تلگرام پیام بده</div>
+      <a class="tg" id="tgLink" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M9.8 15.2l-.4 4.1c.6 0 .8-.3 1.2-.6l2.8-2.6 5.8 4.2c1.1.6 1.8.3 2.1-1l3.8-17.7c.4-1.6-.6-2.2-1.6-1.8L1.7 9.6C.2 10.2.2 11.1 1.4 11.5l5.7 1.8L20.3 5c.6-.4 1.2-.2.7.2z"/></svg><span id="tgId" dir="ltr"></span></a>
+    </div>
+  </form>
+</main>
+
+<!-- پنل کاربر -->
+<div id="appView" hidden>
+  <header class="topbar"><div class="in">
+    <div class="brand"><div class="mark"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4z"/></svg></div><span>ایموجی‌ساز</span></div>
+    <div class="sp"></div>
+    <div class="chip-user"><span class="av" id="avatar">?</span><span id="uname" dir="ltr"></span></div>
+    <button class="sec sm" data-theme-toggle title="تغییر تم">☾</button>
+    <button class="sec sm" id="logout">خروج</button>
+  </div></header>
+
+  <div class="wrap">
+    <section class="card hero">
+      <div class="hi"><div><h1 id="hello">سلام 👋</h1><p class="sub">این پنل مخصوص خودته؛ پک‌ها و کارهایت فقط برای تو نمایش داده می‌شود.</p></div><span class="sp"></span><span id="stBadge" class="badge b-active">فعال</span></div>
+      <div class="stats">
+        <div class="stat"><div class="k">زمان باقی‌مانده</div><div class="v" id="stTime">—</div><div class="bar" id="stTimeBar"><i style="width:0"></i></div></div>
+        <div class="stat"><div class="k">پک‌های ساخته‌شده</div><div class="v" id="stPacks">—</div><div class="bar" id="stPackBar"><i style="width:0"></i></div></div>
+        <div class="stat"><div class="k">باقی‌مانده برای ساخت</div><div class="v" id="stLeft">—</div><div class="mut" id="stProg"></div></div>
+      </div>
+    </section>
+
+    <div id="banner" class="banner" hidden><div id="bannerTxt" style="flex:1"></div><a class="tg" id="bTg" target="_blank" rel="noopener noreferrer" hidden><svg viewBox="0 0 24 24" fill="currentColor"><path d="M9.8 15.2l-.4 4.1c.6 0 .8-.3 1.2-.6l2.8-2.6 5.8 4.2c1.1.6 1.8.3 2.1-1l3.8-17.7c.4-1.6-.6-2.2-1.6-1.8L1.7 9.6C.2 10.2.2 11.1 1.4 11.5l5.7 1.8L20.3 5c.6-.4 1.2-.2.7.2z"/></svg><span id="bTgId" dir="ltr"></span></a></div>
+
+    <section class="card" id="newCard"><h2><span class="n">۱</span>پک و برند جدید</h2>
+      <label>فایل zip پک (شامل فایل‌های tgs)</label><input id="pack" type="file" accept=".zip">
+      <div class="row"><div><label>اسم جدید (برای جای اسم قبلی)</label><input id="brand" type="text" placeholder="AMIN YTI" dir="ltr"></div>
+      <div><label>متن لوگو (مثلاً حروف اول)، اگر عکس لوگو نداری</label><input id="logoText" type="text" placeholder="AY" dir="ltr"></div></div>
+      <div class="row"><div><label>عکس لوگو (PNG/JPG/SVG؛ تک‌رنگ می‌شود)</label><input id="logoFile" type="file" accept="image/*"></div>
+      <div><label>متن به‌جای «فروخته شد / Sold» (اختیاری)</label><input id="soldText" type="text" placeholder="اکانت وی‌آی‌پی رفت خونه بخت"></div></div>
+      <details><summary>تنظیمات بیشتر</summary>
+      <div class="row3"><div><label>فونت اسم</label><select id="font"><option value="auto">خودکار</option><option value="russo">Russo One (لاتین)</option><option value="vazir_black">وزیرمتن Black</option><option value="vazir_bold">وزیرمتن Bold</option><option value="custom">فونت خودم (فایل پایین)</option></select></div>
+      <div><label>فایل فونت (ttf/otf/woff2)</label><input id="fontFile" type="file" accept=".ttf,.otf,.woff,.woff2"></div>
+      <div><label>حذف فایل‌ها (شماره‌ها با کاما)</label><input id="remove" type="text" placeholder="087, 089" dir="ltr"></div></div>
+      <div class="row3"><div><label>اندازه اسم ٪</label><input id="brandScale" type="number" value="100" min="30" max="200"></div><div><label>اندازه لوگو ٪</label><input id="logoScale" type="number" value="100" min="30" max="250"></div><div><label>اندازه متن فروخته‌شد ٪</label><input id="soldScale" type="number" value="100" min="30" max="200"></div></div>
+      <div class="chk"><input id="italic" type="checkbox" checked><span>اسم لاتین کج (ایتالیک)</span></div>
+      <div class="chk"><input id="logoInvert" type="checkbox"><span>لوگو روشن روی زمینه تیره است (معکوس)</span></div>
+      <div class="chk"><input id="dedupe" type="checkbox"><span>فایل‌های تکراری را حذف کن</span></div>
+      <label>توضیح برای هوش مصنوعی (اختیاری)</label><textarea id="notes" placeholder="مثلاً: لوگوهای روی سکه‌ها را عوض کن، متن فروخته شد را دست نزن"></textarea>
+      </details>
+      <div class="acts"><button id="go">تحلیل و شروع ✨</button><span id="msg" class="mut"></span></div>
+    </section>
+
+    <section class="card"><h2><span class="n">۲</span>کارهای من</h2><div id="jobs" class="empty">هنوز کاری نداری.</div></section>
+    <p class="mut" style="text-align:center;margin-top:16px">پردازش سنگین داخل مرورگر خودت انجام می‌شود؛ فقط خلاصه‌ی ساختار و چند عکس کوچک برای تحلیل به سرور می‌رود. پک اصلی فقط در همین مرورگر می‌ماند، پس برای گرفتن خروجی با همین مرورگر برگرد.</p>
+  </div>
+</div>
+<div id="toast"></div>
+<script src="vendor/pako.min.js"></script><script src="vendor/jszip.min.js"></script><script src="vendor/lottie_canvas.min.js"></script>
+<script type="module" src="app.js"></script></body></html>

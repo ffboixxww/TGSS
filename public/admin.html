@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>پنل مدیریت</title><meta name="theme-color" content="#6366f1"><link rel="stylesheet" href="style.css"></head>
+<body>
+<div id="boot" class="boot"><div class="spinner"></div></div>
+
+<main id="login" class="login" hidden>
+  <button class="sec sm themebtn" data-theme-toggle title="تغییر تم">☾</button>
+  <form class="box" id="loginForm">
+    <div class="mark"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4z"/></svg></div>
+    <h1>پنل مدیریت</h1><p class="sub">رمز ادمین را وارد کن</p>
+    <label for="pw">رمز ادمین</label><input id="pw" type="password" dir="ltr" autocomplete="current-password">
+    <div id="lmsg" class="err" style="margin-top:8px"></div>
+    <button class="main" id="loginBtn" type="submit">ورود</button>
+  </form>
+</main>
+
+<div id="panel" hidden>
+  <header class="topbar"><div class="in">
+    <div class="brand"><div class="mark"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4z"/></svg></div><span>مدیریت ایموجی‌ساز</span></div>
+    <div class="sp"></div>
+    <button class="sec sm" data-theme-toggle title="تغییر تم">☾</button>
+    <button class="sec sm" id="logout">خروج</button>
+  </div></header>
+  <div class="wrap">
+    <div class="tabs" id="tabs"><button data-t="users" class="on">👥 کاربران</button><button data-t="keys">🔑 کلیدهای API</button><button data-t="settings">⚙️ تنظیمات</button></div>
+
+    <!-- کاربران -->
+    <section id="t_users">
+      <div class="sumgrid" id="sum"></div>
+      <div class="card"><h2>➕ کاربر جدید</h2>
+        <div class="row"><div><label>نام کاربری (انگلیسی)</label><input id="u_name" type="text" dir="ltr" autocapitalize="none" placeholder="ali123"></div>
+        <div><label>رمز (خالی = خودکار ساخته شود)</label><div class="pw"><input id="u_pass" type="text" dir="ltr" placeholder="خودکار"><button type="button" class="sec sm" id="u_gen">ساخت رمز</button></div></div></div>
+        <div class="row3"><div><label>مدت اشتراک</label><input id="u_dur" type="number" min="1" value="30"></div>
+        <div><label>واحد</label><select id="u_unit"><option value="86400">روز</option><option value="3600">ساعت</option></select></div>
+        <div><label>تعداد پک مجاز</label><input id="u_limit" type="number" min="0" value="10"></div></div>
+        <label>یادداشت (اختیاری؛ فقط خودت می‌بینی)</label><input id="u_note" type="text" placeholder="مثلاً: مشتری کانال X">
+        <div class="acts"><button id="u_add">ساخت کاربر</button><span id="u_msg" class="mut"></span></div>
+      </div>
+      <div class="card"><h2>لیست کاربران</h2>
+        <div class="filters" id="filters"><button class="pill on" data-f="all">همه</button><button class="pill" data-f="active">فعال</button><button class="pill" data-f="expired">منقضی</button><button class="pill" data-f="exhausted">سهمیه تمام</button><button class="pill" data-f="disabled">غیرفعال</button><span class="sp"></span><input id="u_search" type="text" placeholder="جستجو…" dir="ltr"></div>
+        <div id="ulist" class="empty">در حال بارگذاری…</div>
+      </div>
+    </section>
+
+    <!-- کلیدها -->
+    <section id="t_keys" hidden>
+      <div class="card"><h2>افزودن کلید API</h2><p class="sub" style="margin-bottom:6px">هر چند کلید خواستی اضافه کن؛ اگر یکی خطا بدهد خودکار می‌رود سراغ بعدی.</p>
+        <div class="row"><div><label>برچسب</label><input id="k_label" type="text" placeholder="Claude اصلی"></div>
+        <div><label>سرویس</label><select id="k_provider"><option value="anthropic">Anthropic (Claude)</option><option value="openai">OpenAI / سازگار (OpenRouter, Groq, DeepSeek…)</option><option value="gemini">Google Gemini</option></select></div></div>
+        <div class="row"><div><label>مدل</label><input id="k_model" type="text" dir="ltr" placeholder="claude-sonnet-4-5 | gpt-4o | gemini-2.0-flash"></div>
+        <div><label>آدرس پایه (فقط برای سرویس‌های سازگار)</label><input id="k_base" type="text" dir="ltr" placeholder="https://openrouter.ai/api/v1"></div></div>
+        <div class="row"><div><label>کلید API</label><input id="k_key" type="password" dir="ltr"></div><div><label>اولویت (کمتر = اول)</label><input id="k_prio" type="number" value="10"></div></div>
+        <div class="acts"><button id="addBtn">افزودن</button><span id="amsg" class="mut"></span></div></div>
+      <div class="card"><h2>کلیدها</h2><div id="keys" class="empty"></div></div>
+    </section>
+
+    <!-- تنظیمات -->
+    <section id="t_settings" hidden>
+      <div class="card"><h2>پیام خرید در صفحه‌ی ورود (تلگرام)</h2>
+        <p class="sub" style="margin-bottom:6px">زیر فرم ورود نمایش داده می‌شود. اگر هر دو خالی باشند، این بخش نشان داده نمی‌شود.</p>
+        <div class="row"><div><label>آیدی تلگرام (متنی که نمایش داده می‌شود)</label><input id="s_tgid" type="text" dir="ltr" placeholder="@your_id"></div>
+        <div><label>لینک تلگرام (با کلیک باز می‌شود)</label><input id="s_tglink" type="text" dir="ltr" placeholder="https://t.me/your_id"></div></div>
+        <p class="mut" style="margin:8px 0 0">اگر لینک را خالی بگذاری و آیدی درست باشد، لینک خودکار از روی آیدی ساخته می‌شود.</p>
+        <div class="acts"><button id="saveTg">ذخیره</button><span id="tgmsg" class="mut"></span></div></div>
+      <div class="card"><h2>محدودیت سایت</h2><label>حداکثر کار در روز (برای کل سایت)</label><input id="maxday" type="number" style="max-width:180px">
+        <div class="acts"><button id="saveSet" class="sec">ذخیره</button><span id="setmsg" class="mut"></span></div></div>
+    </section>
+  </div>
+</div>
+<div id="toast"></div><div id="modalRoot"></div>
+<script type="module" src="admin.js"></script></body></html>
