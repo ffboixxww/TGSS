@@ -10,7 +10,7 @@ run_worker_first = ["/api/*"]
 [[d1_databases]]
 binding = "DB"
 database_name = "emoji-db"
-database_id = "c42222f3-e880-408e-8c31-2dc9c85fea15"   # printed by: npx wrangler d1 create emoji-db
+database_id = "00c0cf90-f121-4c0d-9704-85e20c4a82f4"   # printed by: npx wrangler d1 create emoji-db
 
 [[queues.producers]]
 binding = "QUEUE"
