@@ -3,7 +3,20 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const fa = (n) => Number(n).toLocaleString('fa-IR');
 const DAY = 86400, HOUR = 3600;
 
-function applyTheme(t) { document.documentElement.dataset.theme = t; try { localStorage.setItem('theme', t); } catch {} document.querySelectorAll('[data-theme-toggle]').forEach((b) => { b.textContent = t === 'dark' ? '☀' : '☾'; }); }
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+  try { localStorage.setItem('theme', t); } catch {}
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.content = t === 'dark' ? '#100d22' : '#faf7ff';
+  document.querySelectorAll('[data-theme-toggle]').forEach((b) => {
+    const glyph = t === 'dark' ? '☀' : '☾';
+    const icon = b.querySelector('.nav-ico');
+    if (icon) icon.textContent = glyph;
+    else b.textContent = glyph;
+    b.setAttribute('aria-label', t === 'dark' ? 'فعال‌کردن تم روشن' : 'فعال‌کردن تم تاریک');
+    b.title = t === 'dark' ? 'تم روشن' : 'تم تاریک';
+  });
+}
 (() => { let t; try { t = localStorage.getItem('theme'); } catch {} applyTheme(t || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')); document.addEventListener('click', (e) => { if (e.target.closest('[data-theme-toggle]')) applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); }); })();
 function toast(t) { const d = document.createElement('div'); d.className = 'toast'; d.textContent = t; $('toast').appendChild(d); setTimeout(() => d.remove(), 3000); }
 

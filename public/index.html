@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>ایموجی‌ساز</title><meta name="robots" content="noindex,nofollow"><meta name="theme-color" content="#6366f1"><link rel="stylesheet" href="style.css"></head>
+<title>پک‌زن ایموجی</title><meta name="robots" content="noindex,nofollow"><meta name="theme-color" content="#6366f1"><link rel="stylesheet" href="style.css"></head>
 <body>
 <div id="boot" class="boot"><div class="spinner"></div></div>
 
@@ -9,8 +9,10 @@
   <button class="sec sm themebtn" data-theme-toggle title="تغییر تم">☾</button>
   <form class="box" id="loginForm" autocomplete="on">
     <div class="mark"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4z"/></svg></div>
-    <h1>ورود به پنل ایموجی‌ساز</h1>
-    <p class="sub">نام کاربری و رمزی که به تو داده شده را وارد کن</p>
+    <div class="login-art" aria-hidden="true"><span>😍</span><span>😎</span><i>✦</i></div>
+    <h1>ورود به پک‌زن ایموجی</h1>
+    <p class="sub">فضای اختصاصی ساخت و شخصی‌سازی پک‌های ایموجی</p>
+    <div class="login-features" aria-label="ویژگی‌ها"><span>✦ خروجی ZIP</span><span>◈ پردازش سریع</span><span>✓ ساده و امن</span></div>
     <label for="lu">نام کاربری</label><input id="lu" type="text" dir="ltr" autocomplete="username" autocapitalize="none" spellcheck="false">
     <label for="lp">رمز عبور</label><div class="pw"><input id="lp" type="password" dir="ltr" autocomplete="current-password"><button type="button" class="sec sm" id="lpToggle">نمایش</button></div>
     <div id="lerr" class="err" style="margin-top:8px"></div>
@@ -25,7 +27,7 @@
 <!-- پنل کاربر -->
 <div id="appView" hidden>
   <header class="topbar"><div class="in">
-    <div class="brand"><div class="mark"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4z"/></svg></div><span>ایموجی‌ساز</span></div>
+    <div class="brand"><div class="mark"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4z"/></svg></div><span>پک‌زن ایموجی</span></div>
     <div class="sp"></div>
     <div class="chip-user"><span class="av" id="avatar">?</span><span id="uname" dir="ltr"></span></div>
     <button class="sec sm" data-theme-toggle title="تغییر تم">☾</button>
@@ -33,8 +35,11 @@
   </div></header>
 
   <div class="wrap">
-    <section class="card hero">
+    <section class="card hero" id="homeSection">
       <div class="hi"><div><h1 id="hello">سلام 👋</h1><p class="sub">این پنل مخصوص خودته؛ پک‌ها و کارهایت فقط برای تو نمایش داده می‌شود.</p></div><span class="sp"></span><span id="stBadge" class="badge b-active">فعال</span></div>
+      <div class="hero-art" aria-hidden="true">
+        <span class="hero-emoji heart">😍</span><span class="hero-emoji cool">😎</span><span class="hero-sticker">✦</span>
+      </div>
       <div class="stats">
         <div class="stat"><div class="k">زمان باقی‌مانده</div><div class="v" id="stTime">—</div><div class="bar" id="stTimeBar"><i style="width:0"></i></div></div>
         <div class="stat"><div class="k">پک‌های مصرف‌شده</div><div class="v" id="stPacks">—</div><div class="bar" id="stPackBar"><i style="width:0"></i></div></div>
@@ -42,9 +47,15 @@
       </div>
     </section>
 
+    <div class="feature-strip" aria-label="ویژگی‌های پک‌زن">
+      <div><span class="feature-icon">▱</span><b>خروجی ZIP</b></div>
+      <div><span class="feature-icon">HD</span><b>کیفیت بالا</b></div>
+      <div><span class="feature-icon">ϟ</span><b>سریع و آسان</b></div>
+    </div>
+
     <div id="banner" class="banner" hidden><div id="bannerTxt" style="flex:1"></div><a class="tg" id="bTg" target="_blank" rel="noopener noreferrer" hidden><svg viewBox="0 0 24 24" fill="currentColor"><path d="M9.8 15.2l-.4 4.1c.6 0 .8-.3 1.2-.6l2.8-2.6 5.8 4.2c1.1.6 1.8.3 2.1-1l3.8-17.7c.4-1.6-.6-2.2-1.6-1.8L1.7 9.6C.2 10.2.2 11.1 1.4 11.5l5.7 1.8L20.3 5c.6-.4 1.2-.2.7.2z"/></svg><span id="bTgId" dir="ltr"></span></a></div>
 
-    <section class="card" id="newCard"><h2><span class="n">۱</span>پک و برند جدید</h2>
+    <section class="card builder-card" id="newCard"><h2><span class="n">۱</span>پک و برند جدید</h2>
       <label>فایل zip پک (شامل فایل‌های tgs)</label><input id="pack" type="file" accept=".zip">
       <div class="row"><div><label>اسم جدید (برای جای اسم قبلی)</label><input id="brand" type="text" placeholder="AMIN YTI" dir="ltr"></div>
       <div><label>متن لوگو (مثلاً حروف اول)، اگر عکس لوگو نداری</label><input id="logoText" type="text" placeholder="AY" dir="ltr"></div></div>
@@ -63,9 +74,15 @@
       <div class="acts"><button id="go">تحلیل و شروع ✨</button><span id="msg" class="mut"></span></div>
     </section>
 
-    <section class="card"><h2><span class="n">۲</span>کارهای من</h2><div id="jobs" class="empty">هنوز کاری نداری.</div></section>
+    <section class="card jobs-card" id="jobsSection"><h2><span class="n">۲</span>کارهای من</h2><div id="jobs" class="empty">هنوز کاری نداری.</div></section>
     <p class="mut" style="text-align:center;margin-top:16px">پردازش سنگین داخل مرورگر خودت انجام می‌شود؛ فقط خلاصه‌ی ساختار و چند عکس کوچک برای تحلیل به سرور می‌رود. پک اصلی فقط در همین مرورگر می‌ماند، پس برای گرفتن خروجی با همین مرورگر برگرد.</p>
   </div>
+  <nav class="mobile-nav" aria-label="میانبرهای صفحه">
+    <button type="button" class="nav-item active" data-scroll="homeSection"><span class="nav-ico">⌂</span><span>خانه</span></button>
+    <button type="button" class="nav-item" data-scroll="newCard"><span class="nav-ico">✦</span><span>ساخت پک</span></button>
+    <button type="button" class="nav-item" data-scroll="jobsSection"><span class="nav-ico">▤</span><span>کارهای من</span></button>
+    <button type="button" class="nav-item nav-theme" data-theme-toggle title="تغییر تم"><span class="nav-ico">☾</span><span>تم</span></button>
+  </nav>
 </div>
 <div id="toast"></div>
 <script type="module" src="entry.js"></script></body></html>

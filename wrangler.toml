@@ -1,4 +1,4 @@
-name = "emoji-rebrander"
+name = "tgs"
 main = "src/worker.js"
 compatibility_date = "2025-09-01"
 
@@ -10,7 +10,7 @@ run_worker_first = ["/api/*", "/app.js", "/lib/*", "/vendor/*"]
 [[d1_databases]]
 binding = "DB"
 database_name = "emoji-db"
-database_id = "00c0cf90-f121-4c0d-9704-85e20c4a82f4"   # printed by: npx wrangler d1 create emoji-db
+database_id = "8d4e9c49-0aee-4f2a-97fe-a8b9675cbe6f"   # printed by: npx wrangler d1 create emoji-db
 
 [[queues.producers]]
 binding = "QUEUE"
