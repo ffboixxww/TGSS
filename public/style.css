@@ -341,3 +341,16 @@ textarea{min-height:66px;resize:vertical}
  .logout-btn span:first-child{display:none}
  .logout-btn span:last-child{font-size:17px}
 }
+
+
+/* Admin-configurable user education link */
+.training-top{display:inline-flex;align-items:center;justify-content:center;gap:7px;text-decoration:none;white-space:nowrap;font-weight:800;border-color:color-mix(in srgb,var(--pri) 30%,var(--br));color:var(--pri)!important}
+.training-top:hover{background:color-mix(in srgb,var(--pri) 9%,var(--surface));border-color:var(--pri)}
+.training-mobile{text-decoration:none;color:var(--mut);font-weight:800}
+.training-mobile .nav-ico{color:var(--pri)}
+.training-mobile:hover{color:var(--pri)}
+@media(max-width:720px){
+  .mobile-nav{grid-template-columns:repeat(6,minmax(0,1fr))}
+  .training-top{display:none!important}
+  .mobile-nav .training-mobile{display:flex}
+}

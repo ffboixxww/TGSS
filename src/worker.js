@@ -307,7 +307,8 @@ async function publicInfo(env) {
   const id = String(await getSetting(env, 'telegram_id', '')).trim();
   let link = String(await getSetting(env, 'telegram_link', '')).trim();
   if (!link && /^@?[A-Za-z0-9_]{4,32}$/.test(id)) link = 'https://t.me/' + id.replace(/^@/, '');
-  return { telegram_id: id, telegram_link: link };
+  const training_url = String(await getSetting(env, 'training_url', '')).trim();
+  return { telegram_id: id, telegram_link: link, training_url };
 }
 const okBase = (v) => !v || /^https:\/\/[^\s<>"']{3,200}$/i.test(String(v));
 const LINK_RE = /^(https?:\/\/|tg:\/\/)[^\s<>"']{3,300}$/i;
@@ -493,7 +494,7 @@ async function handle(req, env) {
     // -- settings --
     if (path === '/api/admin/settings' && m === 'GET') {
       const pi = await publicInfo(env);
-      return json({ max_jobs_per_day: Number(await getSetting(env, 'max_jobs_per_day', '200')), telegram_id: await getSetting(env, 'telegram_id', ''), telegram_link: await getSetting(env, 'telegram_link', ''), effective_link: pi.telegram_link });
+      return json({ max_jobs_per_day: Number(await getSetting(env, 'max_jobs_per_day', '200')), telegram_id: await getSetting(env, 'telegram_id', ''), telegram_link: await getSetting(env, 'telegram_link', ''), training_url: pi.training_url, effective_link: pi.telegram_link });
     }
     if (path === '/api/admin/settings' && m === 'POST') {
       const b = await readJson(req, 3000);
@@ -509,6 +510,18 @@ async function handle(req, env) {
         const link = str(b.telegram_link, 300).trim();
         if (link && !LINK_RE.test(link)) return json({ error: 'لینک باید با https:// یا tg:// شروع شود (مثلاً https://t.me/نام)' }, 400);
         stmts.push(put('telegram_link', link));
+      }
+      if (b.training_url !== undefined) {
+        const training = str(b.training_url, 500).trim();
+        if (training) {
+          try {
+            const u = new URL(training);
+            if (u.protocol !== 'https:' || !u.hostname || u.username || u.password) throw new Error('invalid');
+          } catch {
+            return json({ error: 'لینک آموزش باید یک نشانی معتبر با https:// باشد.' }, 400);
+          }
+        }
+        stmts.push(put('training_url', training));
       }
       if (stmts.length) await env.DB.batch(stmts);
       return json({ ok: true, ...(await publicInfo(env)) });

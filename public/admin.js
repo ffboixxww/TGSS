@@ -177,10 +177,17 @@ $('addBtn').onclick = async () => {
 async function loadSettings() {
   const r = await api('settings'); if (!r.ok) return;
   $('maxday').value = r.max_jobs_per_day; $('s_tgid').value = r.telegram_id || ''; $('s_tglink').value = r.telegram_link || '';
+  $('s_training').value = r.training_url || '';
 }
 $('saveTg').onclick = async () => {
   const r = await api('settings', 'POST', { telegram_id: $('s_tgid').value, telegram_link: $('s_tglink').value });
   $('tgmsg').textContent = r.ok ? 'ذخیره شد ✓' : (r.error || 'خطا'); if (r.ok) loadSettings();
+};
+$('saveTraining').onclick = async () => {
+  const value = $('s_training').value.trim();
+  const r = await api('settings', 'POST', { training_url: value });
+  $('trainingMsg').textContent = r.ok ? 'لینک آموزش ذخیره شد ✓' : (r.error || 'خطا');
+  if (r.ok) loadSettings();
 };
 $('saveSet').onclick = async () => { const r = await api('settings', 'POST', { max_jobs_per_day: Number($('maxday').value) }); $('setmsg').textContent = r.ok ? 'ذخیره شد ✓' : (r.error || 'خطا'); };
 $('logout').onclick = async () => { await api('logout', 'POST'); location.reload(); };

@@ -42,6 +42,21 @@ function setTelegram(a, idEl, box) {
   a.href = link || '#';
   idEl.textContent = id || link.replace(/^https?:\/\//, '');
 }
+function setTrainingLinks(value) {
+  const raw = String(value || '').trim();
+  let safe = '';
+  try {
+    const u = new URL(raw, location.origin);
+    if (u.protocol === 'https:') safe = u.href;
+  } catch {}
+  for (const id of ['trainingTop', 'trainingMobile']) {
+    const a = $(id);
+    if (!a) continue;
+    a.hidden = !safe;
+    if (safe) a.href = safe;
+    else a.removeAttribute('href');
+  }
+}
 function showLogin(msg) {
   app?.stop?.();
   $('appView').hidden = true; $('boot').hidden = true; $('loginView').hidden = false;
@@ -52,7 +67,8 @@ function showLogin(msg) {
 }
 const loadScript = (src) => new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('load failed: ' + src)); document.head.appendChild(s); });
 async function launch(data) {
-  pub = { telegram_id: data.telegram_id, telegram_link: data.telegram_link };
+  pub = { telegram_id: data.telegram_id, telegram_link: data.telegram_link, training_url: data.training_url };
+  setTrainingLinks(pub.training_url);
   try {
     if (!vendorsLoaded) { for (const f of ['vendor/pako.min.js', 'vendor/jszip.min.js', 'vendor/lottie_canvas.min.js']) await loadScript('/' + f); vendorsLoaded = true; }
     app ||= await import('./app.js');
@@ -96,6 +112,7 @@ $('logout').onclick = async () => { await api('/api/auth/logout', { method: 'POS
     const [m, p] = await Promise.all([api('/api/me'), api('/api/public')]);
     silent401 = false;
     pub = p.j || {};
+    setTrainingLinks(pub.training_url);
     if (m.ok) await launch(m.j);
     else showLogin(m.status === 500 || m.j?.code === 'disabled' ? m.j.error : '');
   } catch { silent401 = false; showLogin('اتصال به سرور برقرار نشد'); }
