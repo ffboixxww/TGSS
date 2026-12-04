@@ -40,33 +40,39 @@ function safeEq(a, b) {
 }
 
 // ---------- rate limiting (D1) ----------
-async function rateLimit(env, key, max, windowSec) {
+// One atomic UPSERT per hit, so parallel requests cannot all read "0" and slip through.
+async function rlHit(env, key, windowSec) {
   const t = now();
-  const row = await env.DB.prepare('SELECT n, reset_at FROM rl WHERE k=?').bind(key).first();
-  if (!row || row.reset_at <= t) {
-    await env.DB.prepare('INSERT OR REPLACE INTO rl (k,n,reset_at) VALUES (?,?,?)').bind(key, 1, t + windowSec).run();
-    return true;
-  }
-  if (row.n >= max) return false;
-  await env.DB.prepare('UPDATE rl SET n=n+1 WHERE k=?').bind(key).run();
-  return true;
+  const r = await env.DB.prepare(`INSERT INTO rl (k,n,reset_at) VALUES (?,1,?) ON CONFLICT(k) DO UPDATE SET n=CASE WHEN reset_at<=? THEN 1 ELSE n+1 END, reset_at=CASE WHEN reset_at<=? THEN ? ELSE reset_at END RETURNING n`)
+    .bind(key, t + windowSec, t, t, t + windowSec).first();
+  return Number(r?.n || 1);
 }
+const rlRefund = (env, key) => env.DB.prepare('UPDATE rl SET n=MAX(0,n-1) WHERE k=?').bind(key).run();
+async function rateLimit(env, key, max, windowSec) { return (await rlHit(env, key, windowSec)) <= max; }
 async function getSetting(env, k, d) {
   const r = await env.DB.prepare('SELECT v FROM settings WHERE k=?').bind(k).first();
   return r ? r.v : d;
 }
 
 // ---------- admin session ----------
+const USR_COOKIE = '__Host-usr', ADM_COOKIE = '__Host-adm';
+const sha256hex = async (t) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(t)))].map((b) => b.toString(16).padStart(2, '0')).join('');
+const secretEq = async (a, b) => safeEq(await sha256hex('c|' + a), await sha256hex('c|' + b));   // no length leak
+const adminSig = async (env, exp) => hmac(env, `adm|${exp}|${(await sha256hex('pw|' + env.ADMIN_PASSWORD)).slice(0, 24)}`);
 async function makeSession(env) {
   const exp = now() + 12 * 3600;
-  return `${exp}.${await hmac(env, String(exp))}`;
+  return `${exp}.${await adminSig(env, exp)}`;
 }
 async function isAdmin(req, env) {
-  const m = /(?:^|;\s*)adm=([^;]+)/.exec(req.headers.get('cookie') || '');
-  if (!m) return false;
-  const [exp, sig] = decodeURIComponent(m[1]).split('.');
+  if (!env.ADMIN_PASSWORD) return false;
+  const [exp, sig] = getCookie(req, ADM_COOKIE).split('.');
   if (!exp || !sig || Number(exp) < now()) return false;
-  return safeEq(sig, await hmac(env, exp));
+  return safeEq(sig, await adminSig(env, exp));
+}
+function secretProblem(env) {
+  if (!env.ENC_KEY || env.ENC_KEY.length < 20) return 'ENC_KEY secret must be at least 20 random characters';
+  if (!env.ADMIN_PASSWORD || env.ADMIN_PASSWORD.length < 10) return 'ADMIN_PASSWORD secret must be at least 10 characters';
+  return '';
 }
 
 // ---------- AI providers ----------
@@ -176,9 +182,11 @@ function validatePlan(plan, sigs) {
 }
 
 async function runJob(env, id) {
+  // claim the job atomically: a duplicate queue delivery / retry spam cannot start a second paid AI call
+  const claim = await env.DB.prepare("UPDATE jobs SET status='analyzing', progress='calling AI', attempts=attempts+1, updated_at=? WHERE id=? AND status IN ('queued','waiting_keys','failed')").bind(now(), id).run();
+  if (!claim.meta?.changes) return;
   const job = await env.DB.prepare('SELECT * FROM jobs WHERE id=?').bind(id).first();
-  if (!job || job.status === 'plan_ready') return;
-  await env.DB.prepare("UPDATE jobs SET status='analyzing', progress='calling AI', attempts=attempts+1, updated_at=? WHERE id=?").bind(now(), id).run();
+  if (!job) return;
   const request = JSON.parse(job.request || '{}');
   const summary = JSON.parse(job.summary || '{}');
   const images = JSON.parse(job.images || '[]');
@@ -191,7 +199,13 @@ async function runJob(env, id) {
       const { text: out, label } = await callModel(env, { system: SYSTEM, text: text + (attempt ? '\n\nYour previous answer was invalid JSON/incomplete. Reply with the JSON object only.' : ''), images });
       const plan = validatePlan(extractJson(out), sigs);
       plan.model = label;
-      await env.DB.prepare("UPDATE jobs SET status='plan_ready', plan=?, progress='plan ready', error=NULL, images=NULL, updated_at=? WHERE id=?").bind(JSON.stringify(plan), now(), id).run();
+      // The pack is counted HERE, on the server, in the same transaction that stores the plan: the plan is the
+      // valuable part, and a user can never get it without it being counted (nothing depends on the browser telling us).
+      const t = now();
+      await env.DB.batch([
+        env.DB.prepare("UPDATE users SET packs_used=packs_used+1, last_used=? WHERE id=? AND (SELECT counted FROM jobs WHERE id=?)=0 AND (SELECT status FROM jobs WHERE id=?)='analyzing'").bind(t, job.user_id, id, id),
+        env.DB.prepare("UPDATE jobs SET status='plan_ready', plan=?, progress='plan ready', error=NULL, images=NULL, counted=1, updated_at=? WHERE id=? AND counted=0 AND status='analyzing'").bind(JSON.stringify(plan), t, id),
+      ]);
       return;
     } catch (e) {
       lastErr = e;
@@ -238,17 +252,19 @@ const setCookie = (name, val, maxAge) => `${name}=${encodeURIComponent(val)}; Pa
 // ---------- user passwords + sessions ----------
 // PBKDF2-SHA256 with a per-user salt, peppered with ENC_KEY. Iterations are kept moderate on purpose:
 // the free plan allows only ~10ms CPU per request and login is the only place this runs.
-const PBKDF2_ITER = 6000;
-async function hashPassword(env, password, saltB64) {
-  if (!env.ENC_KEY) throw new Error('ENC_KEY secret is not set');
+// Stored as p1$<iterations>$<salt>$<hash> so the cost can be raised later without breaking old hashes.
+const PBKDF2_ITER = 10000;
+const DUMMY_SALT = 'AAAAAAAAAAAAAAAAAAAAAA==';
+async function hashPassword(env, password, saltB64, iter = PBKDF2_ITER) {
   const salt = saltB64 ? unb64(saltB64) : crypto.getRandomValues(new Uint8Array(16));
   const km = await crypto.subtle.importKey('raw', enc.encode(env.ENC_KEY + '|' + password), 'PBKDF2', false, ['deriveBits']);
-  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: PBKDF2_ITER }, km, 256);
-  return b64(salt) + '.' + b64(bits);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, km, 256);
+  return `p1$${iter}$${b64(salt)}$${b64(bits)}`;
 }
 async function verifyPassword(env, password, stored) {
-  const salt = String(stored).split('.')[0];
-  return safeEq(await hashPassword(env, password, salt), stored);
+  const [v, it, salt] = String(stored).split('$');
+  if (v !== 'p1' || !Number(it)) return false;
+  return safeEq(await hashPassword(env, password, salt, Number(it)), stored);
 }
 const USER_SESSION_SEC = 7 * 86400;
 async function makeUserSession(env, u) {
@@ -257,7 +273,7 @@ async function makeUserSession(env, u) {
 }
 // Returns the user row for a valid session (and an enabled account), else null.
 async function getUser(req, env) {
-  const tok = getCookie(req, 'usr');
+  const tok = getCookie(req, USR_COOKIE);
   const [id, exp, sig] = tok.split('.');
   if (!id || !exp || !sig || Number(exp) < now() || !/^[a-f0-9]{32}$/.test(id)) return null;
   const u = await env.DB.prepare('SELECT * FROM users WHERE id=?').bind(id).first();
@@ -287,6 +303,7 @@ async function publicInfo(env) {
   if (!link && /^@?[A-Za-z0-9_]{4,32}$/.test(id)) link = 'https://t.me/' + id.replace(/^@/, '');
   return { telegram_id: id, telegram_link: link };
 }
+const okBase = (v) => !v || /^https:\/\/[^\s<>"']{3,200}$/i.test(String(v));
 const LINK_RE = /^(https?:\/\/|tg:\/\/)[^\s<>"']{3,300}$/i;
 const USERNAME_RE = /^[a-z0-9][a-z0-9_.-]{2,31}$/;
 function genPassword(n = 10) {
@@ -298,13 +315,25 @@ const clampInt = (v, lo, hi, d) => { const n = Math.round(Number(v)); return Num
 
 // ---------- HTTP ----------
 async function readJson(req, maxBytes) {
-  const len = Number(req.headers.get('content-length') || 0);
-  if (len > maxBytes) throw Object.assign(new Error('payload too large'), { status: 413 });
-  const txt = await req.text();
-  if (txt.length > maxBytes) throw Object.assign(new Error('payload too large'), { status: 413 });
-  return JSON.parse(txt);
+  const bad = (m, status) => Object.assign(new Error(m), { status });
+  if (Number(req.headers.get('content-length') || 0) > maxBytes) throw bad('payload too large', 413);
+  const reader = req.body?.getReader();
+  if (!reader) throw bad('empty body', 400);
+  const parts = []; let n = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    n += value.length;
+    if (n > maxBytes) { reader.cancel().catch(() => {}); throw bad('payload too large', 413); }
+    parts.push(value);
+  }
+  const buf = new Uint8Array(n); let o = 0; for (const p of parts) { buf.set(p, o); o += p.length; }
+  let j; try { j = JSON.parse(dec.decode(buf)); } catch { throw bad('invalid JSON', 400); }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) throw bad('JSON object expected', 400);
+  return j;
 }
 const str = (v, n) => String(v ?? '').slice(0, n);
+const GATED = [/^\/app\.js$/, /^\/lib\//, /^\/vendor\//];
 const AUTH_ERR = () => json({ error: 'ابتدا وارد شو', code: 'auth' }, 401);
 
 async function handle(req, env) {
@@ -313,25 +342,48 @@ async function handle(req, env) {
   const m = req.method;
   await ensureSchema(env);
 
+  // CSRF defence in depth (cookies are already SameSite=Strict + __Host-)
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(m)) {
+    const site = req.headers.get('sec-fetch-site'), origin = req.headers.get('origin');
+    let bad = !!site && !['same-origin', 'none'].includes(site);
+    if (!bad && origin) { try { bad = new URL(origin).host !== url.host; } catch { bad = true; } }
+    if (bad) return json({ error: 'forbidden' }, 403);
+  }
+  const gated = GATED.some((re) => re.test(path));
+  if ((path.startsWith('/api/') && path !== '/api/public') || gated) {
+    const problem = secretProblem(env);
+    if (problem) return json({ error: problem }, 500);
+  }
+  // The application code (not the login page) is only served to logged-in users.
+  if (gated) {
+    if (!(await getUser(req, env))) return new Response('login required', { status: 401, headers: { 'content-type': 'text/plain', 'cache-control': 'no-store' } });
+    const r = await env.ASSETS.fetch(req);
+    const h = new Headers(r.headers); h.set('cache-control', 'private, no-store');
+    return new Response(r.body, { status: r.status, headers: h });
+  }
+  if (!path.startsWith('/api/')) return env.ASSETS.fetch(req);
+
   // ---- public ----
   if (path === '/api/public' && m === 'GET') return json(await publicInfo(env));
 
   // ---- user auth ----
   if (path === '/api/auth/login' && m === 'POST') {
-    if (!env.ENC_KEY) return json({ error: 'ENC_KEY secret is not set' }, 500);
-    if (!(await rateLimit(env, 'ulogin:' + ip(req), 60, 900))) return json({ error: 'تلاش‌های زیاد؛ چند دقیقه بعد دوباره امتحان کن' }, 429);
     const b = await readJson(req, 2000).catch(() => ({}));
     const name = str(b.username, 40).trim().toLowerCase();
     const pass = str(b.password, 200);
     if (!name || !pass) return json({ error: 'نام کاربری و رمز را وارد کن' }, 400);
-    if (!(await rateLimit(env, 'uname:' + name, 10, 900))) return json({ error: 'تلاش‌های زیاد؛ چند دقیقه بعد دوباره امتحان کن' }, 429);
+    // every attempt is counted first (atomically); a correct login gives its attempt back
+    const kIp = 'ulf:' + ip(req), kName = 'ulf:u:' + name;
+    if ((await rlHit(env, kIp, 900)) > 40 || (await rlHit(env, kName, 900)) > 8) return json({ error: 'تلاش‌های زیاد؛ چند دقیقه بعد دوباره امتحان کن' }, 429);
     const u = await env.DB.prepare('SELECT * FROM users WHERE username=?').bind(name).first();
-    if (!u || !(await verifyPassword(env, pass, u.pass_hash))) return json({ error: 'نام کاربری یا رمز اشتباه است' }, 401);
+    const good = u ? await verifyPassword(env, pass, u.pass_hash) : (await hashPassword(env, pass, DUMMY_SALT), false);
+    if (!good) return json({ error: 'نام کاربری یا رمز اشتباه است' }, 401);
+    await rlRefund(env, kIp); await rlRefund(env, kName);
     if (!u.enabled) return json({ error: STATUS_MSG.disabled, code: 'disabled' }, 403);
     await env.DB.prepare('UPDATE users SET last_login=? WHERE id=?').bind(now(), u.id).run();
-    return json({ ok: true }, 200, { 'set-cookie': setCookie('usr', await makeUserSession(env, u), USER_SESSION_SEC) });
+    return json({ ok: true }, 200, { 'set-cookie': setCookie(USR_COOKIE, await makeUserSession(env, u), USER_SESSION_SEC) });
   }
-  if (path === '/api/auth/logout' && m === 'POST') return json({ ok: true }, 200, { 'set-cookie': setCookie('usr', '', 0) });
+  if (path === '/api/auth/logout' && m === 'POST') return json({ ok: true }, 200, { 'set-cookie': setCookie(USR_COOKIE, '', 0) });
   if (path === '/api/me' && m === 'GET') {
     const u = await getUser(req, env);
     if (!u) return AUTH_ERR();
@@ -351,8 +403,8 @@ async function handle(req, env) {
     const b = await readJson(req, 1_500_000);
     const cands = Array.isArray(b?.summary?.candidates) ? b.summary.candidates.slice(0, 40) : [];
     if (!cands.length) return json({ error: 'no candidates in summary' }, 400);
-    const images = (Array.isArray(b.images) ? b.images : []).filter((x) => typeof x === 'string' && x.startsWith('data:image/')).slice(0, 48);
-    const summary = { frameImages: Number(b.summary.frameImages) || 0, candidates: cands.map((c) => ({ sig: str(c.sig, 20), files: Number(c.files) || 0, shapes: Number(c.shapes) || 0, w: Math.round(c.w) || 0, h: Math.round(c.h) || 0, fill: str(c.fill, 30), img: Number(c.img) })) };
+    const images = (Array.isArray(b.images) ? b.images : []).filter((x) => typeof x === 'string' && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(x)).slice(0, 48);
+    const summary = { frameImages: Number(b.summary.frameImages) || 0, candidates: cands.map((c) => ({ sig: str(c?.sig, 20), files: Number(c?.files) || 0, shapes: Number(c?.shapes) || 0, w: Math.round(c?.w) || 0, h: Math.round(c?.h) || 0, fill: str(c?.fill, 30), img: Number(c?.img) })) };
     const request = { brand: str(b.request?.brand, 80), logoText: str(b.request?.logoText, 30), hasLogoImage: !!b.request?.hasLogoImage, soldText: str(b.request?.soldText, 120), notes: str(b.request?.notes, 400) };
     const id = uid(), t = now();
     // One atomic statement: only inserts while (used + in-progress) < limit, so parallel requests can't overshoot.
@@ -363,17 +415,23 @@ async function handle(req, env) {
     await env.QUEUE.send({ id });
     return json({ id });
   }
-  let mm = /^\/api\/jobs\/([a-f0-9]{32})(\/retry|\/complete)?$/.exec(path);
+  let mm = /^\/api\/jobs\/([a-f0-9]{32})(\/retry)?$/.exec(path);
   if (mm) {
     const u = await getUser(req, env);
     if (!u) return AUTH_ERR();
     const id = mm[1], sub = mm[2];
-    const j = await env.DB.prepare('SELECT id,status,progress,plan,error,attempts,counted,created_at,updated_at FROM jobs WHERE id=? AND user_id=?').bind(id, u.id).first();
+    const j = await env.DB.prepare('SELECT id,status,progress,plan,error,attempts,created_at,updated_at FROM jobs WHERE id=? AND user_id=?').bind(id, u.id).first();
     if (!j) return json({ error: 'not found' }, 404);
-    if (!sub && m === 'GET') { const { counted, ...rest } = j; return json({ ...rest, plan: j.plan ? JSON.parse(j.plan) : null }); }
-    if (!sub && m === 'DELETE') { await env.DB.prepare('DELETE FROM jobs WHERE id=? AND user_id=?').bind(id, u.id).run(); return json({ ok: true }); }
-    if (sub === '/retry' && m === 'POST') {
-      if (j.status === 'plan_ready') return json({ ok: true });
+    if (!sub && m === 'GET') return json({ ...j, plan: j.plan ? JSON.parse(j.plan) : null });
+    if (!sub && m === 'DELETE') {
+      // a running analysis can't be deleted: otherwise "start, then delete before it finishes" would burn AI credit for free
+      if (['queued', 'analyzing'].includes(j.status)) return json({ error: 'کار در حال تحلیل است؛ بعد از پایان می‌توانی حذفش کنی', code: 'busy' }, 409);
+      await env.DB.prepare('DELETE FROM jobs WHERE id=? AND user_id=?').bind(id, u.id).run();
+      return json({ ok: true });
+    }
+    if (sub && m === 'POST') {
+      if (!(await rateLimit(env, 'retry:' + u.id, 30, 3600))) return json({ error: 'تعداد درخواست زیاد است؛ کمی بعد امتحان کن' }, 429);
+      if (!['failed', 'waiting_keys'].includes(j.status)) return json({ ok: true });   // finished or already running
       if (j.status === 'failed') {
         const st = userStatus(u, now());
         if (st !== 'active') return json({ error: STATUS_MSG[st], code: st }, 403);
@@ -382,36 +440,26 @@ async function handle(req, env) {
           .bind(now(), id, u.id, u.id, u.id, u.id).run();
         if (!r.meta?.changes) return json({ error: STATUS_MSG.exhausted, code: 'exhausted' }, 403);
       } else {
-        await env.DB.prepare("UPDATE jobs SET status='queued', progress='queued', error=NULL, updated_at=? WHERE id=? AND user_id=?").bind(now(), id, u.id).run();
+        await env.DB.prepare("UPDATE jobs SET status='queued', progress='queued', error=NULL, updated_at=? WHERE id=? AND user_id=? AND status='waiting_keys'").bind(now(), id, u.id).run();
       }
       await env.QUEUE.send({ id });
       return json({ ok: true });
-    }
-    if (sub === '/complete' && m === 'POST') {
-      // The browser calls this after the pack was built successfully. Counted exactly once per job.
-      const t = now();
-      const r = await env.DB.prepare("UPDATE jobs SET counted=1, updated_at=? WHERE id=? AND user_id=? AND counted=0 AND status='plan_ready'").bind(t, id, u.id).run();
-      const first = !!r.meta?.changes;
-      if (first) await env.DB.prepare('UPDATE users SET packs_used=packs_used+1, last_used=? WHERE id=?').bind(t, u.id).run();
-      else if (j.status !== 'plan_ready' && !j.counted) return json({ error: 'job is not ready', code: 'not_ready' }, 409);
-      const fresh = await env.DB.prepare('SELECT * FROM users WHERE id=?').bind(u.id).first();
-      return json({ ok: true, counted: first, user: userView(fresh, now(), await inProgressOf(env, u.id)) });
     }
     return json({ error: 'not found' }, 404);
   }
 
   // ---- admin ----
   if (path === '/api/admin/login' && m === 'POST') {
-    if (!env.ADMIN_PASSWORD) return json({ error: 'ADMIN_PASSWORD secret is not set' }, 500);
-    if (!(await rateLimit(env, 'login:' + ip(req), 8, 900))) return json({ error: 'too many attempts' }, 429);
+    const kIp = 'alf:' + ip(req);
+    if ((await rlHit(env, kIp, 900)) > 8) return json({ error: 'too many attempts' }, 429);
     const b = await readJson(req, 2000).catch(() => ({}));
-    if (!safeEq(String(b.password || ''), env.ADMIN_PASSWORD)) return json({ error: 'wrong password' }, 401);
-    const s = await makeSession(env);
-    return json({ ok: true }, 200, { 'set-cookie': `adm=${encodeURIComponent(s)}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${12 * 3600}` });
+    if (!(await secretEq(String(b.password || ''), env.ADMIN_PASSWORD))) return json({ error: 'wrong password' }, 401);
+    await rlRefund(env, kIp);
+    return json({ ok: true }, 200, { 'set-cookie': setCookie(ADM_COOKIE, await makeSession(env), 12 * 3600) });
   }
   if (path.startsWith('/api/admin/')) {
     if (!(await isAdmin(req, env))) return json({ error: 'unauthorized' }, 401);
-    if (path === '/api/admin/logout') return json({ ok: true }, 200, { 'set-cookie': 'adm=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0' });
+    if (path === '/api/admin/logout') return json({ ok: true }, 200, { 'set-cookie': setCookie(ADM_COOKIE, '', 0) });
 
     // -- settings --
     if (path === '/api/admin/settings' && m === 'GET') {
@@ -449,7 +497,7 @@ async function handle(req, env) {
       const name = str(b.username, 40).trim().toLowerCase();
       if (!USERNAME_RE.test(name)) return json({ error: 'نام کاربری باید ۳ تا ۳۲ حرف انگلیسی، عدد یا ._- باشد' }, 400);
       const password = str(b.password, 100).trim() || genPassword();
-      if (password.length < 4) return json({ error: 'رمز حداقل ۴ حرف باشد' }, 400);
+      if (password.length < 8) return json({ error: 'رمز حداقل ۸ حرف باشد' }, 400);
       const duration = clampInt(b.duration_sec, 3600, 3650 * 86400, 30 * 86400);
       const limit = clampInt(b.pack_limit, 0, 100000, 10);
       const id = uid(), t = now();
@@ -488,7 +536,7 @@ async function handle(req, env) {
         else if (b.add_seconds !== undefined) set('expires_at', Math.max(0, u.expires_at + clampInt(b.add_seconds, -3650 * 86400, 3650 * 86400, 0)));
         if (b.password !== undefined && String(b.password).trim()) {
           password = str(b.password, 100).trim();
-          if (password.length < 4) return json({ error: 'رمز حداقل ۴ حرف باشد' }, 400);
+          if (password.length < 8) return json({ error: 'رمز حداقل ۸ حرف باشد' }, 400);
           set('pass_hash', await hashPassword(env, password));
         }
         if (sets.length) await env.DB.prepare(`UPDATE users SET ${sets.join(',')} WHERE id=?`).bind(...vals, id).run();
@@ -510,6 +558,8 @@ async function handle(req, env) {
       const b = await readJson(req, 5000);
       if (!ADAPTERS[b.provider]) return json({ error: 'provider must be anthropic|openai|gemini' }, 400);
       if (!b.key || !b.model) return json({ error: 'key and model are required' }, 400);
+      if (String(b.key).length > 500) return json({ error: 'key too long' }, 400);
+      if (!okBase(b.base_url)) return json({ error: 'آدرس پایه باید با https:// شروع شود' }, 400);
       const id = uid();
       await env.DB.prepare('INSERT INTO keys (id,label,provider,model,base_url,key_enc,key_tail,priority,enabled,created_at) VALUES (?,?,?,?,?,?,?,?,1,?)')
         .bind(id, str(b.label || b.provider, 60), b.provider, str(b.model, 100), str(b.base_url, 200), await encrypt(env, String(b.key)), String(b.key).slice(-4), Number(b.priority) || 10, now()).run();
@@ -530,6 +580,8 @@ async function handle(req, env) {
       }
       if (m === 'PUT') {
         const b = await readJson(req, 5000);
+        if (b.base_url !== undefined && !okBase(b.base_url)) return json({ error: 'آدرس پایه باید با https:// شروع شود' }, 400);
+        if (b.key && String(b.key).length > 500) return json({ error: 'key too long' }, 400);
         const sets = [], vals = [];
         for (const [f, v] of [['label', b.label], ['model', b.model], ['base_url', b.base_url], ['priority', b.priority], ['enabled', b.enabled === undefined ? undefined : (b.enabled ? 1 : 0)]]) {
           if (v !== undefined) { sets.push(f + '=?'); vals.push(typeof v === 'number' ? v : str(v, 200)); }
@@ -545,16 +597,23 @@ async function handle(req, env) {
   return json({ error: 'not found' }, 404);
 }
 
+const SEC_HEADERS = {
+  'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer',
+  'cross-origin-resource-policy': 'same-origin', 'cross-origin-opener-policy': 'same-origin',
+  'permissions-policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
+  'strict-transport-security': 'max-age=31536000',
+};
 export default {
   async fetch(req, env) {
-    try {
-      const res = await handle(req, env);
-      const h = new Headers(res.headers);
-      h.set('x-content-type-options', 'nosniff');
-      return new Response(res.body, { status: res.status, headers: h });
-    } catch (e) {
-      return json({ error: e.status ? e.message : 'server error: ' + e.message }, e.status || 500);
+    let res;
+    try { res = await handle(req, env); }
+    catch (e) {
+      if (!e.status) console.error('server error:', e && e.stack || e);
+      res = json({ error: e.status ? e.message : 'server error' }, e.status || 500);
     }
+    const h = new Headers(res.headers);
+    for (const [k, v] of Object.entries(SEC_HEADERS)) h.set(k, v);
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
   },
   async queue(batch, env) {
     await ensureSchema(env);

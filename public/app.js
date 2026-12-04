@@ -4,22 +4,6 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fa = (n) => Number(n).toLocaleString('fa-IR');
 
-// ---------- theme ----------
-function applyTheme(t) {
-  document.documentElement.dataset.theme = t;
-  try { localStorage.setItem('theme', t); } catch {}
-  document.querySelectorAll('[data-theme-toggle]').forEach((b) => { b.textContent = t === 'dark' ? '☀' : '☾'; });
-}
-(() => {
-  let t; try { t = localStorage.getItem('theme'); } catch {}
-  applyTheme(t || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
-  document.addEventListener('click', (e) => { if (e.target.closest('[data-theme-toggle]')) applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); });
-})();
-function toast(t) {
-  const d = document.createElement('div'); d.className = 'toast'; d.textContent = t; $('toast').appendChild(d);
-  setTimeout(() => d.remove(), 3200);
-}
-
 // ---------- tiny IndexedDB key/value ----------
 const idb = (() => {
   let p; const open = () => (p ||= new Promise((res, rej) => { const r = indexedDB.open('emoji-rebrander', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }));
@@ -27,17 +11,13 @@ const idb = (() => {
   return { get: (k) => tx('readonly', (s) => s.get(k)), set: (k, v) => tx('readwrite', (s) => s.put(v, k)), del: (k) => tx('readwrite', (s) => s.delete(k)) };
 })();
 
-// ---------- api ----------
-let silent401 = false;
-async function api(path, opts = {}) {
-  const r = await fetch(path, { ...opts, headers: { ...(opts.body ? { 'content-type': 'application/json' } : {}), ...(opts.headers || {}) } });
-  let j = {}; try { j = await r.json(); } catch {}
-  if (r.status === 401 && j.code === 'auth' && !silent401) showLogin('نشست تو تمام شد؛ دوباره وارد شو');
-  return { ok: r.ok, status: r.status, j };
-}
+// ---------- shared helpers come from entry.js ----------
+let ctx = null;
+const api = (...a) => ctx.api(...a);
+const toast = (t) => ctx.toast(t);
 
 // ---------- state ----------
-let me = null, pub = {}, offset = 0;           // offset = server time - local time (ms)
+let me = null, offset = 0;           // offset = server time - local time (ms)
 let jobs = [], jobsKey = 'jobs';
 const ui = new Map();                          // id -> {text, building, tried}
 let building = false, tickTimer = null, pollTimer = null;
@@ -54,33 +34,15 @@ function fmtRemaining(sec) {
 }
 
 // ---------- views ----------
-function setTelegram(a, idEl, withBox) {
-  const id = (pub.telegram_id || '').trim(), link = (pub.telegram_link || '').trim();
-  const on = !!(id || link);
-  if (withBox) withBox.hidden = !on;
-  a.hidden = !on;
-  if (!on) return;
-  a.href = link || '#';
-  idEl.textContent = id || link.replace(/^https?:\/\//, '');
-}
-function showLogin(msg) {
-  clearInterval(tickTimer); clearTimeout(pollTimer);
-  me = null; $('appView').hidden = true; $('boot').hidden = true; $('loginView').hidden = false;
-  setTelegram($('tgLink'), $('tgId'), $('buy'));
-  $('lerr').textContent = msg || '';
-  $('lp').value = '';
-  setTimeout(() => $('lu').focus(), 50);
-}
+export function start(c) { ctx = c; enterApp(c.data); }
+export function stop() { clearInterval(tickTimer); clearTimeout(pollTimer); me = null; }
 function enterApp(data) {
   me = data.user; offset = data.now * 1000 - Date.now();
-  pub = { telegram_id: data.telegram_id, telegram_link: data.telegram_link };
   jobsKey = 'jobs:' + me.username; jobs = loadJobs();
   for (const j of jobs) if (j.built === undefined) j.built = false;
-  $('boot').hidden = true; $('loginView').hidden = true; $('appView').hidden = false;
   $('uname').textContent = me.username; $('avatar').textContent = me.username[0] || '?';
   $('hello').textContent = `سلام ${me.username} 👋`;
   renderStatus(); render(); poll();
-  for (const j of jobs) if (j.built && j.reported === undefined) reportComplete(j);
   clearInterval(tickTimer); tickTimer = setInterval(renderStatus, 20000);
 }
 
@@ -114,30 +76,13 @@ function renderStatus() {
   banner.hidden = st === 'active';
   banner.classList.toggle('bad', st === 'disabled');
   if (st !== 'active') $('bannerTxt').textContent = BANNER[st];
-  setTelegram($('bTg'), $('bTgId'));
+  ctx.setTelegram($('bTg'), $('bTgId'));
   $('go').disabled = st !== 'active' || busyCreating;
 }
 async function refreshMe() {
   const r = await api('/api/me');
   if (r.ok) { me = r.j.user; offset = r.j.now * 1000 - Date.now(); renderStatus(); }
 }
-
-// ---------- login / logout ----------
-$('lpToggle').onclick = () => { const p = $('lp'); const show = p.type === 'password'; p.type = show ? 'text' : 'password'; $('lpToggle').textContent = show ? 'پنهان' : 'نمایش'; };
-$('loginForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const btn = $('lbtn'); btn.disabled = true; $('lerr').textContent = '';
-  try {
-    silent401 = true;
-    const r = await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ username: $('lu').value, password: $('lp').value }) });
-    if (!r.ok) { $('lerr').textContent = r.j.error || 'خطا در ورود'; return; }
-    const m = await api('/api/me');
-    if (!m.ok) { $('lerr').textContent = 'ورود انجام شد اما نشست ذخیره نشد؛ کوکی مرورگر را فعال کن'; return; }
-    enterApp(m.j);
-  } catch { $('lerr').textContent = 'اتصال به سرور برقرار نشد'; }
-  finally { silent401 = false; btn.disabled = false; }
-});
-$('logout').onclick = async () => { await api('/api/auth/logout', { method: 'POST' }); location.reload(); };
 
 // ---------- jobs list ----------
 const STATUS_FA = { queued: 'در صف', analyzing: 'هوش مصنوعی در حال تحلیل', plan_ready: 'تحلیل آماده', waiting_keys: 'منتظر کلید API سالم (خودکار تلاش می‌شود)', failed: 'ناموفق' };
@@ -187,7 +132,9 @@ $('jobs').addEventListener('click', async (e) => {
   }
   if (b.dataset.a === 'del') {
     if (!confirm('این کار حذف شود؟')) return;
-    api(`/api/jobs/${id}`, { method: 'DELETE' }).then(refreshMe).catch(() => {});
+    const dr = await api(`/api/jobs/${id}`, { method: 'DELETE' }).catch(() => null);
+    if (dr && !dr.ok && dr.status !== 404) { toast(dr.j.error || 'حذف نشد'); return; }
+    refreshMe();
     for (const k of ['pack', 'logo', 'font', 'result']) await idb.del(`${id}:${k}`).catch(() => {});
     jobs = jobs.filter((x) => x.id !== id); saveJobs(); render();
   }
@@ -232,7 +179,7 @@ $('go').onclick = async () => {
 async function poll() {
   clearTimeout(pollTimer);
   if (!me) return;
-  let pending = false;
+  let pending = false, becameReady = false;
   for (const j of jobs) {
     if (['plan_ready', 'failed'].includes(j.status)) continue;
     try {
@@ -240,31 +187,20 @@ async function poll() {
       if (r.status === 401) return;
       if (r.status === 404) { j.status = 'failed'; j.error = 'کار در سرور پیدا نشد (منقضی شده؟)'; continue; }
       const s = r.j;
+      if (s.status === 'plan_ready' && j.status !== 'plan_ready') becameReady = true;
       j.status = s.status; j.error = s.status === 'failed' || s.status === 'waiting_keys' ? s.error : ''; if (s.plan) { j.plan = s.plan; j.notes = s.plan.notes; }
     } catch { pending = true; continue; }
     if (!['plan_ready', 'failed'].includes(j.status)) pending = true;
   }
   saveJobs(); await render();
+  if (becameReady) refreshMe();
   for (const j of jobs) if (j.status === 'plan_ready' && !j.built && !ui.get(j.id)?.tried) { await buildJob(j, false); }
-  for (const j of jobs) if (j.built && j.reported === false) await reportComplete(j);
   if (pending) pollTimer = setTimeout(poll, 4000);
-}
-
-// tell the server a pack was built successfully (this is what counts against the quota; server counts each job once)
-async function reportComplete(j) {
-  try {
-    const r = await api(`/api/jobs/${j.id}/complete`, { method: 'POST' });
-    if (r.ok) { j.reported = true; if (r.j.user) { me = r.j.user; renderStatus(); } }
-    else if (r.status === 404 || r.status === 409) j.reported = true;   // old job unknown to the server
-    else j.reported = false;
-  } catch { j.reported = false; }
-  saveJobs();
 }
 
 async function buildJob(j, force) {
   if (building) return;
   building = true; ui.set(j.id, { building: true, tried: true, text: 'در حال ساخت…' }); render();
-  let ok = false;
   try {
     if (!j.plan) { const s = await api('/api/jobs/' + j.id); j.plan = s.j.plan; }
     const buf = await idb.get(j.id + ':pack');
@@ -275,21 +211,10 @@ async function buildJob(j, force) {
     const preview = await previewSheet(files);
     if (fixedTiles?.length) report.unshift({ name: 'اصلاح خودکار', skipped: 'جابه‌جایی تکه‌ها اصلاح شد: ' + fixedTiles.map((n) => n.split('/').pop()).join(', ') });
     await idb.set(j.id + ':result', { zip: blob, preview, report, at: Date.now() });
-    j.built = true; j.error = ''; ok = true;
+    j.built = true; j.error = '';
   } catch (e) { j.error = 'ساخت ناموفق: ' + e.message; console.error(e); }
   ui.set(j.id, { building: false, tried: true });
   building = false; saveJobs();
-  if (ok) await reportComplete(j);
   render();
 }
 
-// ---------- boot ----------
-(async () => {
-  try {
-    silent401 = true;
-    const [m, p] = await Promise.all([api('/api/me'), api('/api/public')]);
-    silent401 = false;
-    pub = p.j || {};
-    if (m.ok) enterApp(m.j); else showLogin(m.j?.code === 'disabled' ? m.j.error : '');
-  } catch { silent401 = false; showLogin('اتصال به سرور برقرار نشد'); }
-})();

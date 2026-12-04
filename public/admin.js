@@ -180,6 +180,6 @@ $('logout').onclick = async () => { await api('logout', 'POST'); location.reload
 $('loginForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const r = await api('login', 'POST', { password: $('pw').value });
-  if (r.ok) { showPanel(); loadUsers(); } else $('lmsg').textContent = r.status === 429 ? 'تلاش‌های زیاد؛ کمی بعد' : 'رمز اشتباه است';
+  if (r.ok) { showPanel(); loadUsers(); } else $('lmsg').textContent = r.status === 429 ? 'تلاش‌های زیاد؛ ۱۵ دقیقه بعد دوباره امتحان کن' : r.status === 500 ? (r.error || 'خطای سرور') : 'رمز اشتباه است';
 });
 (async () => { const r = await api('settings'); if (r.ok) { showPanel(); loadUsers(); } else showLogin(); })();
