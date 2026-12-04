@@ -195,7 +195,6 @@ async function render() {
         ${canDownload ? `<button data-a="dl" data-id="${j.id}">دانلود ZIP</button>` : ''}
         ${canDownload && res?.preview ? `<button class="sec" data-a="dlp" data-id="${j.id}">دانلود پیش‌نمایش</button>` : ''}
         ${awaitingComplete ? `<button data-a="complete" data-id="${j.id}">ثبت تکمیل و فعال‌سازی دانلود</button>` : ''}
-        ${j.status === 'plan_ready' && !u.building && !awaitingComplete ? `<button class="sec" data-a="rebuild" data-id="${j.id}">${canDownload ? 'ساخت دوباره' : 'ساخت خروجی'}</button>` : ''}
         ${['failed', 'waiting_keys'].includes(j.status) ? `<button class="sec" data-a="retry" data-id="${j.id}">تلاش مجدد</button>` : ''}
         <button class="sec" data-a="del" data-id="${j.id}">حذف</button>
       </div>
@@ -254,7 +253,6 @@ $('jobs').addEventListener('click', async (e) => {
   if (b.dataset.a === 'dl') { const r = await idb.get(id + ':result'); download(r?.zip, safeName(j.name) + '_new.zip'); }
   if (b.dataset.a === 'dlp') { const r = await idb.get(id + ':result'); download(r?.preview, safeName(j.name) + '_preview.png'); }
   if (b.dataset.a === 'complete') { const r = await idb.get(id + ':result'); await completeJob(j, r); }
-  if (b.dataset.a === 'rebuild') buildJob(j, true);
   if (b.dataset.a === 'retry') {
     const r = await api(`/api/jobs/${id}/retry`, { method: 'POST' });
     if (!r.ok) { toast(r.j.error || 'خطا'); refreshMe(); return; }
@@ -380,11 +378,11 @@ async function poll() {
   }
   saveJobs(); await render();
   if (becameReady || quotaChanged) refreshMe();
-  for (const j of jobs) if (j.status === 'plan_ready' && !j.built && !ui.get(j.id)?.tried) { await buildJob(j, false); }
+  for (const j of jobs) if (j.status === 'plan_ready' && !j.built && !ui.get(j.id)?.tried) { await buildJob(j); }
   if (pending) pollTimer = setTimeout(poll, 4000);
 }
 
-async function buildJob(j, force) {
+async function buildJob(j) {
   if (building) return;
   building = true;
   ui.set(j.id, { building: true, tried: true, text: 'در حال ساخت فایل نهایی…' });
@@ -395,7 +393,7 @@ async function buildJob(j, force) {
       await completeJob(j, existing);
       return;
     }
-    if (existing?.completed && !force) { j.built = true; return; }
+    if (existing?.completed) { j.built = true; return; }
     if (!j.plan) {
       const s = await api('/api/jobs/' + j.id);
       if (!s.ok) throw new Error(s.j?.error || 'دریافت طرح تحلیل ناموفق بود');
