@@ -354,3 +354,113 @@ textarea{min-height:66px;resize:vertical}
   .training-top{display:none!important}
   .mobile-nav .training-mobile{display:flex}
 }
+
+/* =========================================================
+   v4 — SVG icon system, mockup-matched cards, motion
+   ========================================================= */
+svg{flex:none}
+.mark svg{width:70%;height:70%}
+.brand .mark{font-size:0}
+.login-brand .mark svg{width:72%;height:72%}
+.heading-stack{display:inline-grid;width:34px;height:34px;margin-inline-start:8px;vertical-align:-6px}.heading-stack svg{width:100%;height:100%}
+.feature-icon svg{width:19px;height:19px}
+.field-icon{display:inline-grid;place-items:center;width:18px;height:18px}.field-icon svg{width:17px;height:17px}
+.field label{font-size:12.5px}
+.option-symbol svg{width:17px;height:17px}
+.build-arrow{display:grid;place-items:center}.build-arrow svg{width:19px;height:19px;fill:currentColor;transition:transform .25s}
+.build-button:hover .build-arrow svg{transform:translateX(-4px)}
+.cf-ico svg{width:17px;height:17px}.cf-ico{display:grid;place-items:center}
+.logout-btn span svg,.training-top span svg{width:17px;height:17px}
+.theme-toggle svg,.themebtn svg{display:block}
+.side-heading h2 span,.jobs-heading h2 span{display:grid;place-items:center;width:26px;height:26px;color:var(--pri)}
+.side-heading h2 span svg,.jobs-heading h2 span svg{width:24px;height:24px}
+.remaining-icon svg{width:17px;height:17px}
+.privacy-note span{display:grid;place-items:center}.privacy-note span svg{width:16px;height:16px}
+.nav-ico{display:grid;place-items:center;height:24px}.nav-ico svg{width:21px;height:21px}
+.login-benefits span{display:inline-flex;align-items:center;gap:5px}
+.login-benefits svg{color:var(--pri)}
+
+/* hero illustration */
+.hero-visual{flex:0 0 220px;height:150px}
+.hero-visual::before{display:none}
+.hero-svg{position:absolute;inset:0;width:100%;height:100%;filter:drop-shadow(0 14px 14px rgba(31,95,224,.22))}
+.hs-doc{animation:doc-lift 4.2s ease-in-out infinite;transform-box:fill-box;transform-origin:center}
+.hs-doc2{animation:doc-lift 4.8s ease-in-out -1.4s infinite;transform-box:fill-box;transform-origin:center}
+.hs-zip{animation:zip-tilt 5s ease-in-out infinite;transform-box:fill-box;transform-origin:center}
+:root[data-theme=dark] .hero-svg{filter:drop-shadow(0 14px 16px rgba(8,199,233,.18))}
+.hero-visual .e-love{left:auto;right:52px;top:-2px;font-size:46px}
+.hero-visual .s1{right:4px;top:6px}.hero-visual .s2{left:2px;bottom:18px}
+@keyframes doc-lift{0%,100%{transform:translateY(0)}50%{transform:translateY(-7px)}}
+@keyframes zip-tilt{0%,100%{transform:rotate(0)}50%{transform:rotate(-3deg) translateY(-2px)}}
+
+/* subscription card — as in the mockup */
+.subscription-card .side-heading{flex-direction:row}
+.subscription-card .badge{order:-1}
+.subscription-card .badge::before{display:none}
+.subscription-card .badge.b-active{background:color-mix(in srgb,var(--pri) 11%,var(--surface));color:var(--pri);padding:6px 13px;font-size:12px}
+.plan-row{margin-top:18px;flex-direction:row-reverse;justify-content:space-between}
+.plan-row .big-num{font-size:30px;line-height:1.2;font-weight:900;letter-spacing:-.5px}
+.plan-row span{font-size:12.5px}
+.remaining-row{grid-template-columns:auto 1fr auto;background:color-mix(in srgb,var(--ok) 10%,var(--surface));border:1px solid color-mix(in srgb,var(--ok) 20%,var(--br));padding:9px 11px;border-radius:14px}
+.remaining-row strong{order:3}
+.remaining-icon{background:transparent}
+.remaining-foot{margin-top:14px}
+.side-divider{margin:15px 0 14px}
+
+/* custom file pickers */
+.file-pick{display:flex!important;align-items:center;gap:10px;min-height:42px;margin:0!important;padding:5px 6px;border:1px dashed var(--br);border-radius:12px;background:var(--surface2);cursor:pointer;transition:border-color .18s,background .18s}
+.file-pick:hover{border-color:var(--pri);background:color-mix(in srgb,var(--pri) 5%,var(--surface2))}
+.fp-btn{flex:none;padding:6px 12px;border-radius:9px;background:color-mix(in srgb,var(--pri) 12%,var(--surface));color:var(--pri);font-size:11.5px;font-weight:900}
+.fp-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--mut);font-size:11.5px;font-weight:700}
+.fp-name.has-file{color:var(--tx)}
+.file-native:focus-visible+*,.file-pick:focus-within{outline:3px solid color-mix(in srgb,var(--pri) 40%,transparent);outline-offset:2px}
+
+/* job cards — as in the mockup */
+.job{display:block;padding:13px;border-radius:17px;background:var(--surface2);position:relative;overflow:hidden}
+.job.is-done{background:color-mix(in srgb,var(--ok) 7%,var(--surface));border-color:color-mix(in srgb,var(--ok) 28%,var(--br))}
+.job-head{display:flex;align-items:center;gap:11px}
+.job-ico{flex:none;display:grid;place-items:center;width:44px;height:44px;border-radius:13px;background:color-mix(in srgb,var(--pri) 11%,var(--surface));color:var(--pri)}
+.job-ico svg{width:23px;height:23px}
+.job-ico.ji-done{background:color-mix(in srgb,var(--ok) 15%,var(--surface));color:var(--ok)}
+.job-ico.ji-failed,.job-ico.ji-waiting_keys{background:color-mix(in srgb,var(--bad) 12%,var(--surface));color:var(--bad)}
+.job-spin{width:24px;height:24px;border-radius:50%;border:3px solid color-mix(in srgb,var(--pri) 22%,transparent);border-top-color:var(--pri);animation:sp .85s linear infinite}
+.job-main{flex:1;min-width:0;display:flex;flex-direction:column;line-height:1.55}
+.job-main b{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:auto}
+.job-main .mut{font-size:10.5px}
+.job .badge{flex:none;font-size:10.5px;padding:4px 10px;max-width:46%;white-space:normal;text-align:center;line-height:1.5}
+.job .err,.job-notes{margin-top:9px;font-size:11px}
+.job-preview{margin-top:11px;padding:10px;border:1px solid color-mix(in srgb,var(--ok) 22%,var(--br));border-radius:14px;background:var(--surface)}
+.job-preview .mut{display:block;text-align:center;font-size:10.5px;margin-bottom:6px}
+.job-preview img{margin:0 auto;padding:0;border:0;background:transparent;max-height:240px}
+.job .acts{margin-top:11px}
+.job .acts button{display:inline-flex;align-items:center;justify-content:center;gap:6px;font-size:11px;padding:8px 13px}
+.job .acts button svg{width:15px;height:15px}
+.job .acts .act-dl{flex:1 1 auto;background:color-mix(in srgb,var(--pri) 8%,var(--surface));color:var(--pri);border:1px solid color-mix(in srgb,var(--pri) 35%,var(--br));box-shadow:none}
+.job .acts .act-dl:hover{background:var(--pri);color:#fff}
+.job .acts .act-del:hover{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,var(--br))}
+.jobs-heading .sub{font-size:11px}
+
+/* motion: one page-load sequence, then only responses to the person's actions */
+.job.enter{animation:job-in .45s cubic-bezier(.2,.8,.2,1) both}
+.job.leaving{animation:job-out .28s ease forwards;pointer-events:none}
+@keyframes job-in{from{opacity:0;transform:translateY(14px) scale(.97)}to{opacity:1;transform:none}}
+@keyframes job-out{to{opacity:0;transform:translateX(-26px) scale(.96);max-height:0;margin-top:0;padding-top:0;padding-bottom:0}}
+.job[data-st=done] .job-ico{animation:pop .5s cubic-bezier(.3,1.6,.5,1) both}
+@keyframes pop{from{transform:scale(.4);opacity:0}to{transform:none;opacity:1}}
+.job[data-st=analyzing],.job[data-st=building],.job[data-st=queued]{background-image:linear-gradient(100deg,transparent 30%,color-mix(in srgb,var(--pri) 9%,transparent) 50%,transparent 70%);background-size:250% 100%;animation:job-scan 2.4s linear infinite}
+@keyframes job-scan{from{background-position:120% 0}to{background-position:-120% 0}}
+.feature-strip .feature{animation:card-in .5s both}.feature:nth-child(2){animation-delay:.07s}.feature:nth-child(3){animation-delay:.14s}
+.theme-toggle svg,.themebtn svg{transition:transform .45s cubic-bezier(.3,1.4,.5,1)}
+.theme-toggle:hover svg,.themebtn:hover svg{transform:rotate(25deg)}
+.toast{animation:up .28s cubic-bezier(.2,.9,.3,1.2)}
+.upload-box.has-file{border-style:solid}
+@media(max-width:780px){
+  .hero-visual{flex:0 0 110px;height:84px}.hero-visual .e-love{font-size:26px;right:30px;top:-4px}
+  .plan-row .big-num{font-size:24px}
+  .job-head{gap:9px}.job-ico{width:38px;height:38px}.job-ico svg{width:20px;height:20px}
+  .nav-ico svg{width:20px;height:20px}
+  .job .badge{max-width:40%}
+}
+@media(prefers-reduced-motion:reduce){
+  .hs-doc,.hs-doc2,.hs-zip,.job-spin,.job[data-st=analyzing],.job[data-st=building],.job[data-st=queued]{animation:none!important}
+}

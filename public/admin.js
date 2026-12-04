@@ -30,7 +30,12 @@ const fmtDur = (s) => (s % DAY === 0 ? `${fa(s / DAY)} روز` : s % HOUR === 0 
 
 let hideBoot = () => { $('boot').hidden = true; };
 async function api(path, method = 'GET', body) {
-  const r = await fetch('/api/admin/' + path, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  let r;
+  try {
+    r = await fetch('/api/admin/' + path, { method, credentials: 'same-origin', headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  } catch {
+    return { ok: false, status: 0, error: 'ارتباط با سرور برقرار نشد' };
+  }
   const j = await r.json().catch(() => ({}));
   if (r.status === 401 && path !== 'login') showLogin();
   return { ok: r.ok, status: r.status, ...j };
@@ -78,7 +83,7 @@ function renderUsers() {
   $('ulist').innerHTML = list.map((u) => {
     const st = stOf(u), left = Math.max(0, u.expires_at - nowSec());
     const tp = u.duration_sec ? Math.min(100, left / u.duration_sec * 100) : 0, pp = u.pack_limit ? Math.min(100, u.packs_used / u.pack_limit * 100) : 100;
-    return `<div class="ucard" data-id="${u.id}"><div class="h"><span class="av">${esc(u.username[0])}</span><b>${esc(u.username)}</b><span class="badge b-${st}">${STATUS_FA[st]}</span>${u.note ? `<span class="mut">${esc(u.note)}</span>` : ''}</div>
+    return `<div class="ucard" data-id="${u.id}"><div class="h"><span class="av">${esc(u.username[0])}</span><b>${esc(u.username)}</b><span class="badge b-${st}">${STATUS_FA[st]}</span>${u.password_reset_required ? '<span class="badge b-waiting_keys">نیازمند بازنشانی رمز</span>' : ''}${u.note ? `<span class="mut">${esc(u.note)}</span>` : ''}</div>
       <div class="g"><div><div class="k"><span>زمان</span><span>${fmtRemaining(left)}</span></div><div class="bar ${left <= 0 ? 'bad' : tp < 15 ? 'warn' : ''}"><i style="width:${tp}%"></i></div><div class="mut">تا ${fmtDate(u.expires_at)} · طول اشتراک ${fmtDur(u.duration_sec)}</div></div>
       <div><div class="k"><span>پک‌ها</span><span>${fa(u.packs_used)} از ${fa(u.pack_limit)}${u.in_progress ? ` (+${fa(u.in_progress)} در حال انجام)` : ''}</span></div><div class="bar ${pp >= 100 ? 'bad' : pp >= 80 ? 'warn' : ''}"><i style="width:${pp}%"></i></div><div class="mut">آخرین ورود: ${fmtDate(u.last_login)} · آخرین ساخت: ${fmtDate(u.last_used)}</div></div></div>
       <div class="acts"><button class="sm" data-a="renew" data-id="${u.id}">🔄 تمدید (${fmtDur(u.duration_sec)} + صفر کردن مصرف)</button><button class="sec sm" data-a="edit" data-id="${u.id}">✏️ ویرایش</button><button class="sec sm" data-a="toggle" data-id="${u.id}">${u.enabled ? '⏸ غیرفعال' : '▶️ فعال'}</button><button class="bad sm" data-a="del" data-id="${u.id}">حذف</button></div></div>`;
@@ -107,9 +112,9 @@ $('u_add').onclick = async () => {
 $('ulist').addEventListener('click', async (e) => {
   const b = e.target.closest('button'); if (!b) return;
   const id = b.dataset.id, u = users.find((x) => x.id === id); if (!u) return;
-  if (b.dataset.a === 'renew') { const r = await api(`users/${id}/renew`, 'POST'); toast(r.ok ? 'تمدید شد ✓' : (r.error || 'خطا')); loadUsers(); }
-  if (b.dataset.a === 'toggle') { await api('users/' + id, 'PUT', { enabled: !u.enabled }); toast(u.enabled ? 'غیرفعال شد' : 'فعال شد'); loadUsers(); }
-  if (b.dataset.a === 'del') { if (confirm(`کاربر «${u.username}» و همه‌ی کارهایش حذف شود؟`)) { await api('users/' + id, 'DELETE'); toast('حذف شد'); loadUsers(); } }
+  if (b.dataset.a === 'renew') { const r = await api(`users/${id}/renew`, 'POST'); toast(r.ok ? 'تمدید شد ✓' : (r.error || 'تمدید انجام نشد')); if (r.ok) loadUsers(); }
+  if (b.dataset.a === 'toggle') { const r = await api('users/' + id, 'PUT', { enabled: !u.enabled }); toast(r.ok ? (u.enabled ? 'غیرفعال شد' : 'فعال شد') : (r.error || 'تغییر وضعیت انجام نشد')); if (r.ok) loadUsers(); }
+  if (b.dataset.a === 'del') { if (confirm(`کاربر «${u.username}» و همه‌ی کارهایش حذف شود؟`)) { const r = await api('users/' + id, 'DELETE'); toast(r.ok ? 'حذف شد' : (r.error || 'حذف انجام نشد')); if (r.ok) loadUsers(); } }
   if (b.dataset.a === 'edit') editModal(u);
 });
 
@@ -132,7 +137,7 @@ function editModal(u0) {
     el.querySelector('#e_quick').onclick = async (e) => {
       const b = e.target.closest('button'); if (!b) return;
       const r = await api('users/' + u.id, 'PUT', { add_seconds: Number(b.dataset.s) });
-      if (r.ok) { u = r.user; remDirty = false; sync(); toast('زمان تغییر کرد ✓'); }
+      if (r.ok) { u = r.user; remDirty = false; sync(); toast('زمان تغییر کرد ✓'); } else toast(r.error || 'تغییر زمان انجام نشد');
     };
     el.querySelector('#e_save').onclick = async () => {
       const body = { pack_limit: Number(el.querySelector('#e_limit').value), packs_used: Number(el.querySelector('#e_used').value), duration_sec: Math.round(Number(el.querySelector('#e_dur').value) * DAY), note: el.querySelector('#e_note').value };
@@ -161,10 +166,10 @@ async function loadKeys() {
 $('keys').addEventListener('click', async (e) => {
   const b = e.target.closest('button'); if (!b) return;
   const id = b.dataset.id, a = b.dataset.a;
-  if (a === 'test') { b.textContent = '...'; const r = await api(`keys/${id}/test`, 'POST'); alert(r.ok ? 'کلید کار می‌کند ✓' : 'خطا: ' + r.error); }
-  if (a === 'toggle') await api('keys/' + id, 'PUT', { enabled: b.dataset.en !== '1' });
-  if (a === 'key') { const k = prompt('کلید API جدید:'); if (k) await api('keys/' + id, 'PUT', { key: k }); }
-  if (a === 'del' && confirm('حذف شود؟')) await api('keys/' + id, 'DELETE');
+  if (a === 'test') { b.textContent = '...'; b.disabled = true; const r = await api(`keys/${id}/test`, 'POST'); alert(r.ok ? 'کلید کار می‌کند ✓' : 'خطا: ' + (r.error || 'ارتباط برقرار نشد')); }
+  if (a === 'toggle') { const r = await api('keys/' + id, 'PUT', { enabled: b.dataset.en !== '1' }); if (!r.ok) toast(r.error || 'تغییر وضعیت کلید انجام نشد'); }
+  if (a === 'key') { const k = prompt('کلید API جدید:'); if (k) { const r = await api('keys/' + id, 'PUT', { key: k }); toast(r.ok ? 'کلید به‌روزرسانی شد ✓' : (r.error || 'خطا')); } }
+  if (a === 'del' && confirm('حذف شود؟')) { const r = await api('keys/' + id, 'DELETE'); if (!r.ok) toast(r.error || 'حذف کلید انجام نشد'); }
   loadKeys();
 });
 $('addBtn').onclick = async () => {
@@ -196,6 +201,6 @@ $('logout').onclick = async () => { await api('logout', 'POST'); location.reload
 $('loginForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const r = await api('login', 'POST', { password: $('pw').value });
-  if (r.ok) { showPanel(); loadUsers(); } else $('lmsg').textContent = r.status === 429 ? 'تلاش‌های زیاد؛ ۱۵ دقیقه بعد دوباره امتحان کن' : r.status === 500 ? (r.error || 'خطای سرور') : 'رمز اشتباه است';
+  if (r.ok) { showPanel(); loadUsers(); } else $('lmsg').textContent = r.status === 429 ? 'تلاش‌های زیاد؛ ۱۵ دقیقه بعد دوباره امتحان کن' : r.status === 500 ? (r.error || 'خطای سرور') : r.status === 0 ? (r.error || 'ارتباط با سرور برقرار نشد') : 'رمز اشتباه است';
 });
 (async () => { const r = await api('settings'); if (r.ok) { showPanel(); loadUsers(); } else showLogin(); })();

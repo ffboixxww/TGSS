@@ -70,8 +70,8 @@ async function isAdmin(req, env) {
   return safeEq(sig, await adminSig(env, exp));
 }
 function secretProblem(env) {
-  if (!env.ENC_KEY || env.ENC_KEY.length < 20) return 'ENC_KEY secret must be at least 20 random characters';
-  if (!env.ADMIN_PASSWORD || env.ADMIN_PASSWORD.length < 10) return 'ADMIN_PASSWORD secret must be at least 10 characters';
+  if (!env.ENC_KEY || env.ENC_KEY.trim().length < 20) return 'ENC_KEY secret must be at least 20 random characters';
+  if (!env.ADMIN_PASSWORD || env.ADMIN_PASSWORD.trim().length < 10) return 'ADMIN_PASSWORD secret must be at least 10 characters';
   return '';
 }
 
@@ -83,7 +83,8 @@ async function callAnthropic(k, { system, text, images }) {
   const content = [];
   for (const u of images) { const p = dataUrlParts(u); if (p) content.push({ type: 'image', source: { type: 'base64', media_type: p.mime, data: p.data } }); }
   content.push({ type: 'text', text });
-  const r = await fetch((k.base_url || 'https://api.anthropic.com') + '/v1/messages', {
+  const base = (k.base_url || 'https://api.anthropic.com').replace(/\/+$/, '');
+  const r = await fetch(base + '/v1/messages', {
     method: 'POST', signal: k.signal, redirect: 'manual',
     headers: { 'x-api-key': k.key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
     body: JSON.stringify({ model: k.model, max_tokens: 4096, system, messages: [{ role: 'user', content }] }),
@@ -96,7 +97,7 @@ async function callAnthropic(k, { system, text, images }) {
 async function callOpenAI(k, { system, text, images }) {
   const content = [{ type: 'text', text }];
   for (const u of images) content.push({ type: 'image_url', image_url: { url: u } });
-  const base = (k.base_url || 'https://api.openai.com/v1').replace(/\/$/, '');
+  const base = (k.base_url || 'https://api.openai.com/v1').replace(/\/+$/, '');
   const r = await fetch(base + '/chat/completions', {
     method: 'POST', signal: k.signal, redirect: 'manual',
     headers: { authorization: 'Bearer ' + k.key, 'content-type': 'application/json' },
@@ -110,7 +111,7 @@ async function callOpenAI(k, { system, text, images }) {
 async function callGemini(k, { system, text, images }) {
   const parts = [{ text }];
   for (const u of images) { const p = dataUrlParts(u); if (p) parts.push({ inline_data: { mime_type: p.mime, data: p.data } }); }
-  const base = (k.base_url || 'https://generativelanguage.googleapis.com').replace(/\/$/, '');
+  const base = (k.base_url || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
   const r = await fetch(`${base}/v1beta/models/${encodeURIComponent(k.model)}:generateContent`, {
     method: 'POST', signal: k.signal, redirect: 'manual',
     headers: { 'x-goog-api-key': k.key, 'content-type': 'application/json' },
@@ -194,12 +195,28 @@ async function runJob(env, id) {
     await env.DB.prepare('DELETE FROM jobs WHERE id=? AND created_at<=?').bind(id, now() - 86400).run();
     return;
   }
-  const request = JSON.parse(job.request || '{}');
-  const summary = JSON.parse(job.summary || '{}');
-  const images = JSON.parse(job.images || '[]');
-  const sigs = new Set((summary.candidates || []).map((c) => String(c.sig)));
-  const cand = (summary.candidates || []).map((c) => ({ id: c.sig, files: c.files, shapes: c.shapes, size: `${c.w}x${c.h}`, fill: c.fill, imageIndex: c.img }));
-  const text = `User request: ${JSON.stringify({ newBrandName: request.brand || '', newLogoText: request.logoText || '', hasNewLogoImage: !!request.hasLogoImage, newSoldText: request.soldText || '', notes: request.notes || '' })}\n\nCandidates (image number refers to the order of attached pictures; the first ${summary.frameImages || 0} pictures are animation frames, then one picture per candidate in list order):\n${JSON.stringify(cand)}`;
+  const owner = await env.DB.prepare('SELECT enabled,expires_at FROM users WHERE id=?').bind(job.user_id).first();
+  if (!owner || !owner.enabled || Number(owner.expires_at) <= now()) {
+    await env.DB.prepare("UPDATE jobs SET status='failed', progress='account inactive', error='اشتراک پیش از شروع تحلیل غیرفعال یا منقضی شده است', updated_at=? WHERE id=? AND status='analyzing'")
+      .bind(now(), id).run();
+    return;
+  }
+  let request, summary, images, sigs, cand, text;
+  try {
+    request = JSON.parse(job.request || '{}');
+    summary = JSON.parse(job.summary || '{}');
+    images = JSON.parse(job.images || '[]');
+    if (!Array.isArray(summary.candidates) || !summary.candidates.length || !Array.isArray(images)) throw new Error('job payload invalid');
+    sigs = new Set(summary.candidates.map((c) => String(c.sig)));
+    if (!sigs.size || sigs.size !== summary.candidates.length) throw new Error('candidate signatures invalid');
+    cand = summary.candidates.map((c) => ({ id: c.sig, files: c.files, shapes: c.shapes, size: `${c.w}x${c.h}`, fill: c.fill, imageIndex: c.img }));
+    text = `User request: ${JSON.stringify({ newBrandName: request.brand || '', newLogoText: request.logoText || '', hasNewLogoImage: !!request.hasLogoImage, newSoldText: request.soldText || '', notes: request.notes || '' })}\n\nCandidates (image number refers to the order of attached pictures; the first ${summary.frameImages || 0} pictures are animation frames, then one picture per candidate in list order):\n${JSON.stringify(cand)}`;
+  } catch (e) {
+    await env.DB.prepare("UPDATE jobs SET status='failed', progress='invalid job data', error='اطلاعات ذخیره‌شده این کار معتبر نیست', updated_at=? WHERE id=? AND status='analyzing'")
+      .bind(now(), id).run();
+    console.error('invalid job payload', id, String(e?.message || e));
+    return;
+  }
   let lastErr;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -233,17 +250,76 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, pass_hash TEXT NOT NULL, note TEXT DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, duration_sec INTEGER NOT NULL DEFAULT 2592000, expires_at INTEGER NOT NULL, pack_limit INTEGER NOT NULL DEFAULT 10, packs_used INTEGER NOT NULL DEFAULT 0, last_login INTEGER NOT NULL DEFAULT 0, last_used INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
 ];
 let schemaP = null;
+async function tableColumns(env, table) {
+  // `table` is an internal constant, never request-controlled.
+  const { results } = await env.DB.prepare(`PRAGMA table_info(${table})`).all();
+  return new Set((results || []).map((r) => r.name));
+}
+async function addColumnIfMissing(env, table, column, definition) {
+  let cols = await tableColumns(env, table);
+  if (cols.has(column)) return;
+  try {
+    await env.DB.prepare(`ALTER TABLE ${table} ADD COLUMN ${definition}`).run();
+  } catch (e) {
+    // Multiple Worker isolates can perform the first-request migration simultaneously.
+    // Ignore only a duplicate-column race, not genuine D1/schema errors.
+    cols = await tableColumns(env, table);
+    if (!cols.has(column)) throw e;
+  }
+}
 function ensureSchema(env) {
   return (schemaP ||= (async () => {
     await env.DB.batch(SCHEMA.map((s) => env.DB.prepare(s)));
-    const { results } = await env.DB.prepare('PRAGMA table_info(jobs)').all();
-    const cols = new Set((results || []).map((r) => r.name));
-    const alters = [];
-    if (!cols.has('user_id')) alters.push(env.DB.prepare('ALTER TABLE jobs ADD COLUMN user_id TEXT'));
-    if (!cols.has('counted')) alters.push(env.DB.prepare('ALTER TABLE jobs ADD COLUMN counted INTEGER NOT NULL DEFAULT 0'));
-    if (!cols.has('counted_token')) alters.push(env.DB.prepare('ALTER TABLE jobs ADD COLUMN counted_token TEXT'));
-    if (alters.length) await env.DB.batch(alters);
-    await env.DB.batch([env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_jobs_user ON jobs(user_id, counted, status)')]);
+
+    // Jobs migration from earlier releases.
+    await addColumnIfMissing(env, 'jobs', 'user_id', 'user_id TEXT');
+    await addColumnIfMissing(env, 'jobs', 'counted', 'counted INTEGER NOT NULL DEFAULT 0');
+    await addColumnIfMissing(env, 'jobs', 'counted_token', 'counted_token TEXT');
+    // Retire legacy triggers: current reservation/counting is atomic in Worker SQL,
+    // and keeping the old triggers would mutate obsolete `used`/`reserved` columns.
+    await env.DB.batch([
+      env.DB.prepare('DROP TRIGGER IF EXISTS trg_job_complete_account'),
+      env.DB.prepare('DROP TRIGGER IF EXISTS trg_job_release_reservation'),
+      env.DB.prepare('DROP TRIGGER IF EXISTS trg_job_delete_reservation'),
+    ]);
+
+    // Users migration: older installations used password_salt/password_hash,
+    // active, duration_seconds, quota and used. Add the current columns first,
+    // then copy compatible values without dropping any legacy data.
+    const userColsBefore = await tableColumns(env, 'users');
+    const userDefs = [
+      ['pass_hash', "pass_hash TEXT NOT NULL DEFAULT ''"],
+      ['note', "note TEXT DEFAULT ''"],
+      ['enabled', 'enabled INTEGER NOT NULL DEFAULT 1'],
+      ['duration_sec', 'duration_sec INTEGER NOT NULL DEFAULT 2592000'],
+      ['expires_at', 'expires_at INTEGER NOT NULL DEFAULT 0'],
+      ['pack_limit', 'pack_limit INTEGER NOT NULL DEFAULT 10'],
+      ['packs_used', 'packs_used INTEGER NOT NULL DEFAULT 0'],
+      ['last_login', 'last_login INTEGER NOT NULL DEFAULT 0'],
+      ['last_used', 'last_used INTEGER NOT NULL DEFAULT 0'],
+      ['created_at', 'created_at INTEGER NOT NULL DEFAULT 0'],
+    ];
+    for (const [column, definition] of userDefs) await addColumnIfMissing(env, 'users', column, definition);
+    const uc = await tableColumns(env, 'users');
+    // Mark and apply this one-time data copy in a single atomic D1 batch. Without the marker,
+    // every cold Worker isolate would copy stale legacy values over later admin edits.
+    const migrations = [env.DB.prepare("INSERT OR IGNORE INTO settings (k,v) VALUES ('migration_users_v4','running')")];
+    const once = "AND (SELECT v FROM settings WHERE k='migration_users_v4')='running'";
+    if (!userColsBefore.has('enabled') && uc.has('active')) migrations.push(env.DB.prepare(`UPDATE users SET enabled=CASE WHEN active IS NULL THEN enabled ELSE active END WHERE 1=1 ${once}`));
+    if (!userColsBefore.has('duration_sec') && uc.has('duration_seconds')) migrations.push(env.DB.prepare(`UPDATE users SET duration_sec=CASE WHEN duration_seconds>0 THEN duration_seconds ELSE duration_sec END WHERE 1=1 ${once}`));
+    if (!userColsBefore.has('pack_limit') && uc.has('quota')) migrations.push(env.DB.prepare(`UPDATE users SET pack_limit=CASE WHEN quota IS NULL THEN pack_limit ELSE quota END WHERE 1=1 ${once}`));
+    if (!userColsBefore.has('packs_used') && uc.has('used')) migrations.push(env.DB.prepare(`UPDATE users SET packs_used=CASE WHEN used IS NULL THEN packs_used ELSE used END WHERE 1=1 ${once}`));
+    // Some intermediate releases already stored the complete p1$... encoding in password_hash.
+    // Raw legacy hashes cannot be safely converted without knowing their original KDF parameters;
+    // those accounts must have their password reset by the administrator.
+    if (!userColsBefore.has('pass_hash') && uc.has('password_hash')) migrations.push(env.DB.prepare(`UPDATE users SET pass_hash=password_hash WHERE (pass_hash IS NULL OR pass_hash='') AND password_hash LIKE 'p1$%' ${once}`));
+    migrations.push(env.DB.prepare("UPDATE settings SET v='done' WHERE k='migration_users_v4' AND v='running'"));
+    await env.DB.batch(migrations);
+
+    await env.DB.batch([
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_jobs_user ON jobs(user_id, counted, status)'),
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at)'),
+    ]);
   })().catch((e) => { schemaP = null; throw e; }));
 }
 
@@ -263,14 +339,19 @@ const PBKDF2_ITER = 10000;
 const DUMMY_SALT = 'AAAAAAAAAAAAAAAAAAAAAA==';
 async function hashPassword(env, password, saltB64, iter = PBKDF2_ITER) {
   const salt = saltB64 ? unb64(saltB64) : crypto.getRandomValues(new Uint8Array(16));
+  if (salt.length !== 16 || !Number.isSafeInteger(iter) || iter < 1000 || iter > 100000) throw new Error('PBKDF2 parameters are invalid or unsupported');
   const km = await crypto.subtle.importKey('raw', enc.encode(env.ENC_KEY + '|' + password), 'PBKDF2', false, ['deriveBits']);
   const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, km, 256);
   return `p1$${iter}$${b64(salt)}$${b64(bits)}`;
 }
 async function verifyPassword(env, password, stored) {
-  const [v, it, salt] = String(stored).split('$');
-  if (v !== 'p1' || !Number(it)) return false;
-  return safeEq(await hashPassword(env, password, salt, Number(it)), stored);
+  const [v, it, salt, digest] = String(stored || '').split('$');
+  const iterations = Number(it);
+  // Cloudflare Workers WebCrypto supports at most 100,000 PBKDF2 iterations.
+  // Bound stored values too, so a corrupt row cannot request unbounded CPU work.
+  if (v !== 'p1' || !Number.isSafeInteger(iterations) || iterations < 1000 || iterations > 100000 || !salt || !digest) return false;
+  try { return safeEq(await hashPassword(env, password, salt, iterations), stored); }
+  catch { return false; }
 }
 const USER_SESSION_SEC = 7 * 86400;
 async function makeUserSession(env, u) {
@@ -294,6 +375,7 @@ const userView = (u, t, inProg = 0) => ({
   id: u.id, username: u.username, note: u.note || '', enabled: !!u.enabled, status: userStatus(u, t),
   expires_at: u.expires_at, remaining: Math.max(0, u.expires_at - t), duration_sec: u.duration_sec,
   pack_limit: u.pack_limit, packs_used: u.packs_used, in_progress: inProg,
+  password_reset_required: (() => { const p = String(u.pass_hash || '').split('$'); const n = Number(p[1]); return p[0] !== 'p1' || !Number.isSafeInteger(n) || n < 1000 || n > 100000; })(),
   last_login: u.last_login, last_used: u.last_used, created_at: u.created_at,
 });
 const STATUS_MSG = {
@@ -304,14 +386,35 @@ const STATUS_MSG = {
 
 // ---------- public contact info (Telegram) ----------
 async function publicInfo(env) {
-  const id = String(await getSetting(env, 'telegram_id', '')).trim();
+  const storedId = String(await getSetting(env, 'telegram_id', '')).trim();
+  const id = /^@?[A-Za-z0-9_]{4,32}$/.test(storedId) ? storedId : '';
   let link = String(await getSetting(env, 'telegram_link', '')).trim();
-  if (!link && /^@?[A-Za-z0-9_]{4,32}$/.test(id)) link = 'https://t.me/' + id.replace(/^@/, '');
-  const training_url = String(await getSetting(env, 'training_url', '')).trim();
+  if (!link && id) link = 'https://t.me/' + id.replace(/^@/, '');
+  if (link && !isTelegramLink(link)) link = '';
+  const rawTraining = String(await getSetting(env, 'training_url', '')).trim();
+  let training_url = '';
+  try {
+    const u = new URL(rawTraining);
+    if (u.protocol === 'https:' && u.hostname && !u.username && !u.password) training_url = u.href;
+  } catch {}
   return { telegram_id: id, telegram_link: link, training_url };
 }
-const okBase = (v) => !v || /^https:\/\/[^\s<>"']{3,200}$/i.test(String(v));
-const LINK_RE = /^(https?:\/\/|tg:\/\/)[^\s<>"']{3,300}$/i;
+const okBase = (v) => {
+  if (!v) return true;
+  try {
+    const u = new URL(String(v));
+    return u.protocol === 'https:' && !!u.hostname && !u.username && !u.password && !u.search && !u.hash && String(v).length <= 200;
+  } catch { return false; }
+};
+function isTelegramLink(value) {
+  try {
+    const u = new URL(String(value));
+    if (u.username || u.password) return false;
+    if (u.protocol === 'https:') return ['t.me', 'telegram.me'].includes(u.hostname.toLowerCase()) && u.pathname !== '/';
+    if (u.protocol === 'tg:') return ['resolve', 'join'].includes(u.hostname.toLowerCase()) && [...u.searchParams.values()].some((v) => /^[A-Za-z0-9_+-]{4,128}$/.test(v));
+    return false;
+  } catch { return false; }
+}
 const USERNAME_RE = /^[a-z0-9][a-z0-9_.-]{2,31}$/;
 function genPassword(n = 10) {
   const al = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -345,7 +448,18 @@ const AUTH_ERR = () => json({ error: 'ابتدا وارد شو', code: 'auth' },
 
 async function handle(req, env) {
   const url = new URL(req.url);
-  const path = url.pathname;
+  const rawPath = url.pathname;
+  let path = rawPath;
+  try {
+    for (let i = 0; i < 3; i++) {
+      const decoded = decodeURIComponent(path);
+      if (decoded === path) break;
+      path = decoded;
+    }
+  } catch { return json({ error: 'invalid path' }, 400); }
+  if (/%[0-9a-f]{2}/i.test(path) || path.includes('\\') || path.includes('\0')) return json({ error: 'invalid path' }, 400);
+  path = path.replace(/\/{2,}/g, '/');
+  if (path.split('/').some((part) => part === '.' || part === '..')) return json({ error: 'invalid path' }, 400);
   const m = req.method;
   await ensureSchema(env);
 
@@ -363,8 +477,12 @@ async function handle(req, env) {
   }
   // The application code (not the login page) is only served to logged-in users.
   if (gated) {
+    if (!['GET', 'HEAD'].includes(m)) return json({ error: 'method not allowed' }, 405);
     if (!(await getUser(req, env))) return new Response('login required', { status: 401, headers: { 'content-type': 'text/plain', 'cache-control': 'no-store' } });
-    const r = await env.ASSETS.fetch(req);
+    const assetUrl = new URL(url);
+    assetUrl.pathname = path;
+    const assetReq = new Request(assetUrl, { method: m, headers: req.headers });
+    const r = await env.ASSETS.fetch(assetReq);
     const h = new Headers(r.headers); h.set('cache-control', 'private, no-store');
     return new Response(r.body, { status: r.status, headers: h });
   }
@@ -387,7 +505,14 @@ async function handle(req, env) {
     if (!good) return json({ error: 'نام کاربری یا رمز اشتباه است' }, 401);
     await rlRefund(env, kIp); await rlRefund(env, kName);
     if (!u.enabled) return json({ error: STATUS_MSG.disabled, code: 'disabled' }, 403);
-    await env.DB.prepare('UPDATE users SET last_login=? WHERE id=?').bind(now(), u.id).run();
+    // Upgrade older valid hashes after successful login; existing p1$ hashes remain readable.
+    const storedIterations = Number(String(u.pass_hash || '').split('$')[1] || 0);
+    if (storedIterations > 0 && storedIterations < PBKDF2_ITER) {
+      u.pass_hash = await hashPassword(env, pass);
+      await env.DB.prepare('UPDATE users SET pass_hash=?, last_login=? WHERE id=?').bind(u.pass_hash, now(), u.id).run();
+    } else {
+      await env.DB.prepare('UPDATE users SET last_login=? WHERE id=?').bind(now(), u.id).run();
+    }
     return json({ ok: true }, 200, { 'set-cookie': setCookie(USR_COOKIE, await makeUserSession(env, u), USER_SESSION_SEC) });
   }
   if (path === '/api/auth/logout' && m === 'POST') return json({ ok: true }, 200, { 'set-cookie': setCookie(USR_COOKIE, '', 0) });
@@ -403,24 +528,71 @@ async function handle(req, env) {
     if (!u) return AUTH_ERR();
     const t0 = now(), st = userStatus(u, t0);
     if (st !== 'active') return json({ error: STATUS_MSG[st] || 'اجازه‌ی استفاده نداری', code: st }, 403);
-    if (!(await rateLimit(env, 'job:' + u.id, 30, 3600))) return json({ error: 'تعداد درخواست زیاد است؛ کمی بعد امتحان کن' }, 429);
-    const maxPerDay = Number(await getSetting(env, 'max_jobs_per_day', '200'));
-    const day = 'day:' + new Date().toISOString().slice(0, 10);
-    if (!(await rateLimit(env, day, maxPerDay, 86400))) return json({ error: 'سقف روزانه‌ی سایت پر شده؛ فردا دوباره امتحان کن' }, 429);
+    if (!(await rateLimit(env, 'jobreq:' + u.id, 60, 3600))) return json({ error: 'تعداد درخواست زیاد است؛ کمی بعد امتحان کن' }, 429);
     const b = await readJson(req, 1_500_000);
-    const cands = Array.isArray(b?.summary?.candidates) ? b.summary.candidates.slice(0, 40) : [];
-    if (!cands.length) return json({ error: 'no candidates in summary' }, 400);
-    const images = (Array.isArray(b.images) ? b.images : []).filter((x) => typeof x === 'string' && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(x)).slice(0, 48);
-    const summary = { frameImages: Number(b.summary.frameImages) || 0, candidates: cands.map((c) => ({ sig: str(c?.sig, 20), files: Number(c?.files) || 0, shapes: Number(c?.shapes) || 0, w: Math.round(c?.w) || 0, h: Math.round(c?.h) || 0, fill: str(c?.fill, 30), img: Number(c?.img) })) };
-    const request = { brand: str(b.request?.brand, 80), logoText: str(b.request?.logoText, 30), hasLogoImage: !!b.request?.hasLogoImage, soldText: str(b.request?.soldText, 120), notes: str(b.request?.notes, 400) };
-    const id = uid(), t = now();
-    // One atomic statement: only inserts while (used + in-progress) < limit, so parallel requests can't overshoot.
-    const r = await env.DB.prepare(`INSERT INTO jobs (id,status,progress,request,summary,images,created_at,updated_at,user_id,counted)
-      SELECT ?,?,?,?,?,?,?,?,?,0 WHERE (SELECT packs_used FROM users WHERE id=?) + (SELECT COUNT(*) FROM jobs WHERE user_id=? AND counted=0 AND status IN ${RESERVING}) < (SELECT pack_limit FROM users WHERE id=?)`)
-      .bind(id, 'queued', 'queued', JSON.stringify(request), JSON.stringify(summary), JSON.stringify(images), t, t, u.id, u.id, u.id, u.id).run();
-    if (!r.meta?.changes) return json({ error: STATUS_MSG.exhausted, code: 'exhausted' }, 403);
-    await env.QUEUE.send({ id });
-    return json({ id, created_at: t, expires_at: t + 86400 });
+    const rawCands = b?.summary?.candidates;
+    if (!Array.isArray(rawCands) || !rawCands.length || rawCands.length > 40) return json({ error: 'فهرست اجزای پک نامعتبر است' }, 400);
+    const rawImages = b.images;
+    if (!Array.isArray(rawImages) || !rawImages.length || rawImages.length > 48) return json({ error: 'تصاویر تحلیل پک نامعتبر است' }, 400);
+    const imageRe = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+    if (rawImages.some((x) => typeof x !== 'string' || x.length > 500000 || !imageRe.test(x))) return json({ error: 'یکی از تصاویر تحلیل معتبر نیست' }, 400);
+    const imageBytes = rawImages.reduce((n, x) => n + x.length, 0);
+    if (imageBytes > 1_300_000) return json({ error: 'حجم تصاویر تحلیل زیاد است؛ دوباره تحلیل کن' }, 413);
+    const images = rawImages;
+    const cands = [];
+    const seenSigs = new Set();
+    for (const c of rawCands) {
+      const sig = str(c?.sig, 20);
+      const img = Number(c?.img);
+      if (!/^[a-z0-9]{1,20}$/i.test(sig) || seenSigs.has(sig) || !Number.isInteger(img) || img < 0 || img >= images.length) {
+        return json({ error: 'ساختار اجزای تحلیل نامعتبر است' }, 400);
+      }
+      seenSigs.add(sig);
+      cands.push({ sig, files: clampInt(c?.files, 0, 10000, 0), shapes: clampInt(c?.shapes, 0, 100000, 0), w: clampInt(c?.w, 0, 4096, 0), h: clampInt(c?.h, 0, 4096, 0), fill: str(c?.fill, 30), img });
+    }
+    const summary = { frameImages: clampInt(b.summary?.frameImages, 0, 12, 0), candidates: cands };
+    const request = { brand: str(b.request?.brand, 80), logoText: str(b.request?.logoText, 30), hasLogoImage: !!b.request?.hasLogoImage, soldText: str(b.request?.soldText, 80), notes: str(b.request?.notes, 400) };
+    // A client-generated cryptographically random ID lets the browser persist the original files
+    // before reserving quota; the server still validates ownership on every later operation.
+    const requestedId = str(b.id, 32);
+    const id = /^[a-f0-9]{32}$/.test(requestedId) ? requestedId : uid();
+    const t = now();
+    const maxPerDay = clampInt(await getSetting(env, 'max_jobs_per_day', '200'), 1, 100000, 200);
+    const day = 'day:' + new Date().toISOString().slice(0, 10);
+    const userJobKey = 'job:' + u.id;
+    if (!(await rateLimit(env, userJobKey, 30, 3600))) return json({ error: 'تعداد پک‌های جدید در ساعت به سقف رسیده است' }, 429);
+    if (!(await rateLimit(env, day, maxPerDay, 86400))) {
+      await rlRefund(env, userJobKey);
+      return json({ error: 'سقف روزانه‌ی سایت پر شده؛ فردا دوباره امتحان کن' }, 429);
+    }
+    // One atomic INSERT checks enabled/time/quota against the current row, not a stale auth snapshot.
+    let r;
+    try {
+      r = await env.DB.prepare(`INSERT INTO jobs (id,status,progress,request,summary,images,created_at,updated_at,user_id,counted)
+        SELECT ?,?,?,?,?,?,?,?,?,0 WHERE EXISTS (
+          SELECT 1 FROM users u WHERE u.id=? AND u.enabled=1 AND u.expires_at>?
+          AND u.packs_used + (SELECT COUNT(*) FROM jobs j WHERE j.user_id=u.id AND j.counted=0 AND j.status IN ${RESERVING}) < u.pack_limit
+        )`)
+        .bind(id, 'queued', 'queued', JSON.stringify(request), JSON.stringify(summary), JSON.stringify(images), t, t, u.id, u.id, t).run();
+    } catch (e) {
+      await rlRefund(env, userJobKey); await rlRefund(env, day);
+      if (/UNIQUE|constraint/i.test(String(e.message))) return json({ error: 'شناسه کار تکراری است؛ دوباره تلاش کن', code: 'duplicate' }, 409);
+      throw e;
+    }
+    if (!r.meta?.changes) {
+      await rlRefund(env, userJobKey); await rlRefund(env, day);
+      const fresh = await env.DB.prepare('SELECT * FROM users WHERE id=?').bind(u.id).first();
+      const status = fresh ? userStatus(fresh, now()) : 'disabled';
+      return json({ error: STATUS_MSG[status] || STATUS_MSG.exhausted, code: status === 'active' ? 'exhausted' : status }, 403);
+    }
+    let queuePending = false;
+    try { await env.QUEUE.send({ id }); }
+    catch (e) {
+      queuePending = true;
+      console.error('queue send deferred; cron will recover job:', String(e?.message || e));
+      await env.DB.prepare("UPDATE jobs SET updated_at=? WHERE id=? AND status='queued'").bind(t - 601, id).run();
+    }
+    return json({ id, created_at: t, expires_at: t + 86400, queue_pending: queuePending });
   }
   // Count a pack only after the browser has built and stored the final ZIP.
   // A random per-request token makes the two-statement D1 batch idempotent under retries/races.
@@ -434,15 +606,16 @@ async function handle(req, env) {
     if (job.counted) return json({ ok: true, already_counted: true });
     if (job.status !== 'plan_ready') return json({ error: 'تحلیل پک هنوز آماده نیست', code: 'not_ready' }, 409);
     const token = uid(), t = now();
-    await env.DB.batch([
+    const batchResult = await env.DB.batch([
       env.DB.prepare("UPDATE jobs SET counted=1, counted_token=?, updated_at=? WHERE id=? AND user_id=? AND status='plan_ready' AND counted=0")
         .bind(token, t, id, u.id),
       env.DB.prepare("UPDATE users SET packs_used=packs_used+1, last_used=? WHERE id=? AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND user_id=? AND counted=1 AND counted_token=?)")
         .bind(t, u.id, id, u.id, token),
     ]);
+    if (Number(batchResult?.[1]?.meta?.changes || 0) > 0) return json({ ok: true, already_counted: false });
     const fresh = await env.DB.prepare('SELECT counted,counted_token FROM jobs WHERE id=? AND user_id=?').bind(id, u.id).first();
     if (!fresh?.counted) return json({ error: 'ثبت تکمیل پک انجام نشد؛ دوباره تلاش کن', code: 'complete_failed' }, 409);
-    return json({ ok: true, already_counted: fresh.counted_token !== token });
+    return json({ ok: true, already_counted: true });
   }
 
   let mm = /^\/api\/jobs\/([a-f0-9]{32})(\/retry)?$/.exec(path);
@@ -454,25 +627,37 @@ async function handle(req, env) {
     if (!j || Number(j.created_at) <= now() - 86400) return json({ error: 'کار پیدا نشد یا بیش از ۲۴ ساعت از ساخت آن گذشته است', code: 'not_found' }, 404);
     if (!sub && m === 'GET') return json({ ...j, plan: j.plan ? JSON.parse(j.plan) : null });
     if (!sub && m === 'DELETE') {
-      // a running analysis can't be deleted: otherwise "start, then delete before it finishes" would burn AI credit for free
-      if (['queued', 'analyzing'].includes(j.status)) return json({ error: 'کار در حال تحلیل است؛ بعد از پایان می‌توانی حذفش کنی', code: 'busy' }, 409);
-      await env.DB.prepare('DELETE FROM jobs WHERE id=? AND user_id=?').bind(id, u.id).run();
+      // Re-check status inside the DELETE itself to close the race with Queue/Cron transitions.
+      const del = await env.DB.prepare("DELETE FROM jobs WHERE id=? AND user_id=? AND status NOT IN ('queued','analyzing')").bind(id, u.id).run();
+      if (!del.meta?.changes) {
+        const fresh = await env.DB.prepare('SELECT status FROM jobs WHERE id=? AND user_id=?').bind(id, u.id).first();
+        if (!fresh) return json({ ok: true, already_deleted: true });
+        return json({ error: 'کار در حال تحلیل است؛ بعد از پایان می‌توانی حذفش کنی', code: 'busy' }, 409);
+      }
       return json({ ok: true });
     }
     if (sub && m === 'POST') {
       if (!(await rateLimit(env, 'retry:' + u.id, 30, 3600))) return json({ error: 'تعداد درخواست زیاد است؛ کمی بعد امتحان کن' }, 429);
       if (!['failed', 'waiting_keys'].includes(j.status)) return json({ ok: true });   // finished or already running
+      const st = userStatus(u, now());
+      if (st !== 'active') return json({ error: STATUS_MSG[st], code: st }, 403);
+      let r;
       if (j.status === 'failed') {
-        const st = userStatus(u, now());
-        if (st !== 'active') return json({ error: STATUS_MSG[st], code: st }, 403);
-        const r = await env.DB.prepare(`UPDATE jobs SET status='queued', progress='queued', error=NULL, updated_at=? WHERE id=? AND user_id=? AND status='failed'
+        r = await env.DB.prepare(`UPDATE jobs SET status='queued', progress='queued', error=NULL, updated_at=? WHERE id=? AND user_id=? AND status='failed'
+          AND EXISTS (SELECT 1 FROM users u WHERE u.id=? AND u.enabled=1 AND u.expires_at>?)
           AND (SELECT packs_used FROM users WHERE id=?) + (SELECT COUNT(*) FROM jobs WHERE user_id=? AND counted=0 AND status IN ${RESERVING}) < (SELECT pack_limit FROM users WHERE id=?)`)
-          .bind(now(), id, u.id, u.id, u.id, u.id).run();
+          .bind(now(), id, u.id, u.id, now(), u.id, u.id, u.id).run();
         if (!r.meta?.changes) return json({ error: STATUS_MSG.exhausted, code: 'exhausted' }, 403);
       } else {
-        await env.DB.prepare("UPDATE jobs SET status='queued', progress='queued', error=NULL, updated_at=? WHERE id=? AND user_id=? AND status='waiting_keys'").bind(now(), id, u.id).run();
+        r = await env.DB.prepare("UPDATE jobs SET status='queued', progress='queued', error=NULL, updated_at=? WHERE id=? AND user_id=? AND status='waiting_keys' AND EXISTS (SELECT 1 FROM users WHERE id=? AND enabled=1 AND expires_at>?)")
+          .bind(now(), id, u.id, u.id, now()).run();
+        if (!r.meta?.changes) return json({ ok: true, already_running: true });
       }
-      await env.QUEUE.send({ id });
+      try { await env.QUEUE.send({ id }); }
+      catch (e) {
+        console.error('retry queue send deferred:', String(e?.message || e));
+        await env.DB.prepare("UPDATE jobs SET updated_at=? WHERE id=? AND status='queued'").bind(now() - 601, id).run();
+      }
       return json({ ok: true });
     }
     return json({ error: 'not found' }, 404);
@@ -489,7 +674,7 @@ async function handle(req, env) {
   }
   if (path.startsWith('/api/admin/')) {
     if (!(await isAdmin(req, env))) return json({ error: 'unauthorized' }, 401);
-    if (path === '/api/admin/logout') return json({ ok: true }, 200, { 'set-cookie': setCookie(ADM_COOKIE, '', 0) });
+    if (path === '/api/admin/logout' && m === 'POST') return json({ ok: true }, 200, { 'set-cookie': setCookie(ADM_COOKIE, '', 0) });
 
     // -- settings --
     if (path === '/api/admin/settings' && m === 'GET') {
@@ -508,7 +693,7 @@ async function handle(req, env) {
       }
       if (b.telegram_link !== undefined) {
         const link = str(b.telegram_link, 300).trim();
-        if (link && !LINK_RE.test(link)) return json({ error: 'لینک باید با https:// یا tg:// شروع شود (مثلاً https://t.me/نام)' }, 400);
+        if (link && !isTelegramLink(link)) return json({ error: 'لینک باید یک آدرس معتبر تلگرام باشد؛ مانند https://t.me/username یا tg://resolve?domain=username' }, 400);
         stmts.push(put('telegram_link', link));
       }
       if (b.training_url !== undefined) {
@@ -613,12 +798,15 @@ async function handle(req, env) {
       if (mm[2] && m === 'POST') {
         const row = await env.DB.prepare('SELECT * FROM keys WHERE id=?').bind(id).first();
         if (!row) return json({ error: 'not found' }, 404);
+        if (!(await rateLimit(env, 'keytest:' + id, 8, 900))) return json({ error: 'تعداد تست کلید زیاد است؛ بعداً دوباره امتحان کن' }, 429);
+        const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 30000);
         try {
           const key = await decrypt(env, row.key_enc);
-          const out = await ADAPTERS[row.provider]({ key, model: row.model, base_url: row.base_url }, { system: 'Reply with the JSON {"ok":true} only.', text: 'ping', images: [] });
+          const out = await ADAPTERS[row.provider]({ key, model: row.model, base_url: row.base_url, signal: ctrl.signal }, { system: 'Reply with the JSON {"ok":true} only.', text: 'ping', images: [] });
           await env.DB.prepare("UPDATE keys SET cooldown_until=0, fails_in_row=0, last_error='' WHERE id=?").bind(id).run();
           return json({ ok: true, reply: out.slice(0, 80) });
-        } catch (e) { return json({ ok: false, error: String(e.message).slice(0, 300) }); }
+        } catch (e) { return json({ ok: false, error: e.name === 'AbortError' ? 'زمان تست کلید تمام شد' : String(e.message).slice(0, 300) }); }
+        finally { clearTimeout(timer); }
       }
       if (m === 'PUT') {
         const b = await readJson(req, 5000);
@@ -668,10 +856,17 @@ export default {
     await ensureSchema(env);
     const t = now();
     // retry jobs that were waiting for keys (also stuck 'queued'/'analyzing' > 10 min), only for enabled users
-    const { results } = await env.DB.prepare("SELECT id FROM jobs WHERE (status='waiting_keys' OR (status IN ('queued','analyzing') AND updated_at<?)) AND created_at>? AND user_id IN (SELECT id FROM users WHERE enabled=1) LIMIT 20").bind(t - 600, t - 86400).all();
+    const stale = t - 600, cutoff = t - 86400;
+    const { results } = await env.DB.prepare("SELECT id FROM jobs WHERE (status='waiting_keys' OR (status IN ('queued','analyzing') AND updated_at<?)) AND created_at>? AND user_id IN (SELECT id FROM users WHERE enabled=1 AND expires_at>?) LIMIT 20").bind(stale, cutoff, t).all();
     for (const r of results) {
-      await env.DB.prepare("UPDATE jobs SET status='queued', updated_at=? WHERE id=?").bind(t, r.id).run();
-      await env.QUEUE.send({ id: r.id });
+      const moved = await env.DB.prepare("UPDATE jobs SET status='queued', updated_at=? WHERE id=? AND created_at>? AND (status='waiting_keys' OR (status IN ('queued','analyzing') AND updated_at<?))")
+        .bind(t, r.id, cutoff, stale).run();
+      if (!moved.meta?.changes) continue;
+      try { await env.QUEUE.send({ id: r.id }); }
+      catch (e) {
+        console.error('cron queue send failed; next cron will retry:', String(e?.message || e));
+        await env.DB.prepare("UPDATE jobs SET updated_at=? WHERE id=? AND status='queued'").bind(t - 601, r.id).run();
+      }
     }
     // Privacy/retention: remove each user's job metadata and AI plan after 24 hours.
     // The browser separately removes the original ZIP and generated output from IndexedDB.

@@ -11,9 +11,13 @@ const FONTS = {
   vazir_bold: { family: 'VazirBold', url: 'fonts/Vazirmatn-Bold.woff2', weight: '700' },
 };
 const loaded = new Set();
+const customFamilies = new WeakMap();
+let customFontSeq = 0;
 export async function loadFont(key, customFile) {
-  if (key === 'custom' && customFile) {
-    const fam = 'Custom' + customFile.size;
+  if (key === 'custom') {
+    if (!customFile) throw new Error('برای استفاده از فونت دلخواه، ابتدا فایل فونت را انتخاب کن');
+    let fam = customFamilies.get(customFile);
+    if (!fam) { fam = 'CustomFont' + (++customFontSeq); customFamilies.set(customFile, fam); }
     if (!loaded.has(fam)) { const f = new FontFace(fam, await customFile.arrayBuffer()); await f.load(); document.fonts.add(f); loaded.add(fam); }
     return fam;
   }
@@ -30,12 +34,16 @@ async function trace(canvas, tol) {
   const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
   const svg = await potrace(img, { turdsize: 5, turnpolicy: 4, alphamax: 1, opticurve: 1, opttolerance: tol, pathonly: false, extractcolors: false, posterizelevel: 2, posterizationalgorithm: 0 });
   const text = String(svg);
+  if (text.length > 2_000_000) throw new Error('تعداد جزئیات لوگو بیش از حد زیاد است؛ تصویر ساده‌تری انتخاب کن');
   const ds = [...text.matchAll(/\sd="([^"]+)"/g)].map((m) => m[1]);
   if (!ds.length) throw new Error('potrace returned no path');
+  if (ds.length > 2000) throw new Error('تعداد مسیرهای لوگو بیش از حد زیاد است؛ تصویر ساده‌تری انتخاب کن');
   // potrace emits decipoints with a flipped y axis: translate(tx,ty) scale(sx,sy)
   const tm = /translate\(([-\d.]+)[ ,]+([-\d.]+)\)\s*scale\(([-\d.]+)[ ,]+([-\d.]+)\)/.exec(text);
   const [tx, ty, sx, sy] = tm ? tm.slice(1, 5).map(Number) : [0, 0, 1, 1];
   const paths = ds.flatMap((d) => svgPathToCurves(d));
+  const pointCount = paths.reduce((n, p) => n + p.v.length, 0);
+  if (!paths.length || pointCount > 30000) throw new Error('تعداد نقاط لوگو بیش از حد زیاد است؛ تصویر ساده‌تری انتخاب کن');
   for (const p of paths) {
     p.v = p.v.map(([x, y]) => [tx + sx * x, ty + sy * y]);
     p.i = p.i.map(([x, y]) => [sx * x, sy * y]);
@@ -45,7 +53,9 @@ async function trace(canvas, tol) {
 }
 function cropBounds(canvas) {
   const { width: W, height: H } = canvas;
-  const d = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) throw new Error('مرورگر امکان خواندن تصویر را ندارد');
+  const d = ctx.getImageData(0, 0, W, H).data;
   let x0 = W, y0 = H, x1 = 0, y1 = 0;
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (d[(y * W + x) * 4] < 128) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
   return { x0, y0, x1: x1 + 1, y1: y1 + 1 };
@@ -57,14 +67,26 @@ function norm(paths, b) {
 }
 
 export async function traceText(text, { fontKey = 'auto', customFile = null, italic = 0.2, tol = 0.6 } = {}) {
+  text = String(text ?? '').trim();
+  if (!text) throw new Error('متن برای تبدیل به لوگو خالی است');
   const key = pickFont(text, fontKey);
   const family = await loadFont(key, customFile);
-  const size = 360, pad = 80;
+  let size = 280;
+  const pad = 60;
+  if (String(text).length > 80) throw new Error('متن بیش از ۸۰ نویسه است؛ کوتاه‌ترش کن');
   const probe = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+  if (!probe) throw new Error('مرورگر امکان پردازش متن را ندارد');
   const arab = hasArabic(text);
   const fw = key === 'custom' ? '400' : (FONTS[key]?.weight || '400');
-  probe.font = `${fw} ${size}px "${family}"`; probe.direction = arab ? 'rtl' : 'ltr';
-  const w = Math.ceil(probe.measureText(text).width) + pad * 2 + Math.ceil(size * italic);
+  probe.direction = arab ? 'rtl' : 'ltr';
+  probe.font = `${fw} ${size}px "${family}"`;
+  let w = Math.ceil(probe.measureText(text).width) + pad * 2 + Math.ceil(size * italic);
+  if (w > 6000) {
+    size = Math.max(100, Math.floor(size * 6000 / w));
+    probe.font = `${fw} ${size}px "${family}"`;
+    w = Math.ceil(probe.measureText(text).width) + pad * 2 + Math.ceil(size * italic);
+  }
+  if (!Number.isFinite(w) || w < 1 || w > 6000 || w * (size * 2 + pad) > 4_000_000) throw new Error('ابعاد متن برای پردازش بیش از حد بزرگ است');
   const c = document.createElement('canvas'); c.width = w; c.height = size * 2 + pad;
   const ctx = c.getContext('2d', { willReadFrequently: true });
   ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
@@ -79,21 +101,25 @@ export async function traceText(text, { fontKey = 'auto', customFile = null, ita
 }
 export async function traceImage(file, { tol = 0.6, invert = false, threshold = 140 } = {}) {
   const bmp = await createImageBitmap(file);
-  const max = 600, s = Math.min(1, max / Math.max(bmp.width, bmp.height));
-  const pad = 40, w = Math.round(bmp.width * s), h = Math.round(bmp.height * s);
-  const c = document.createElement('canvas'); c.width = w + pad * 2; c.height = h + pad * 2;
-  const ctx = c.getContext('2d', { willReadFrequently: true });
-  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
-  ctx.drawImage(bmp, pad, pad, w, h);
-  const im = ctx.getImageData(0, 0, c.width, c.height), d = im.data;
-  // composite on white happened (alpha handled); threshold on luminance
-  for (let i = 0; i < d.length; i += 4) {
-    const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    const dark = invert ? lum >= threshold : lum < threshold;
-    d[i] = d[i + 1] = d[i + 2] = dark ? 0 : 255; d[i + 3] = 255;
-  }
-  ctx.putImageData(im, 0, 0);
-  return finish(c, tol);
+  try {
+    if (!bmp.width || !bmp.height || bmp.width * bmp.height > 25_000_000) throw new Error('ابعاد تصویر لوگو بیش از حد بزرگ است');
+    const max = 600, s = Math.min(1, max / Math.max(bmp.width, bmp.height));
+    const pad = 40, w = Math.max(1, Math.round(bmp.width * s)), h = Math.max(1, Math.round(bmp.height * s));
+    const c = document.createElement('canvas'); c.width = w + pad * 2; c.height = h + pad * 2;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('مرورگر امکان پردازش تصویر را ندارد');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(bmp, pad, pad, w, h);
+    const im = ctx.getImageData(0, 0, c.width, c.height), d = im.data;
+    // Composite on white (alpha handled), then threshold on luminance.
+    for (let i = 0; i < d.length; i += 4) {
+      const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      const dark = invert ? lum >= threshold : lum < threshold;
+      d[i] = d[i + 1] = d[i + 2] = dark ? 0 : 255; d[i + 3] = 255;
+    }
+    ctx.putImageData(im, 0, 0);
+    return await finish(c, tol);
+  } finally { bmp.close?.(); }
 }
 async function finish(canvas, tol) {
   const b = cropBounds(canvas);

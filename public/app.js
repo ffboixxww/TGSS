@@ -8,10 +8,22 @@ const fa = (n) => Number(n).toLocaleString('fa-IR');
 const idb = (() => {
   let p;
   const open = () => (p ||= new Promise((res, rej) => {
-    const r = indexedDB.open('emoji-rebrander', 1);
-    r.onupgradeneeded = () => r.result.createObjectStore('kv');
-    r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
+    let settled = false;
+    const fail = (err) => { if (settled) return; settled = true; p = null; rej(err || new Error('IndexedDB unavailable')); };
+    let r;
+    try { r = indexedDB.open('emoji-rebrander', 1); }
+    catch (e) { fail(e); return; }
+    r.onupgradeneeded = () => {
+      if (!r.result.objectStoreNames.contains('kv')) r.result.createObjectStore('kv');
+    };
+    r.onsuccess = () => {
+      if (settled) { r.result.close(); return; }
+      settled = true;
+      r.result.onversionchange = () => { r.result.close(); p = null; };
+      res(r.result);
+    };
+    r.onerror = () => fail(r.error);
+    r.onblocked = () => fail(new Error('پایگاه ذخیره‌سازی مرورگر در تب دیگری قفل شده است؛ تب‌های دیگر سایت را ببند'));
   }));
   const tx = async (mode, fn) => {
     const db = await open();
@@ -30,6 +42,18 @@ const idb = (() => {
   };
 })();
 
+// IndexedDB is the durable browser store; keep a volatile fallback so a storage quota error
+// does not discard a ZIP that has already been generated in memory.
+const volatileResults = new Map();
+async function getLocalResult(id) {
+  if (volatileResults.has(id)) return volatileResults.get(id);
+  try {
+    const saved = await idb.get(id + ':result');
+    if (saved) return saved;
+  } catch (e) { console.warn('IndexedDB result read failed; using in-memory result', e); }
+  return null;
+}
+
 // ---------- shared helpers come from entry.js ----------
 let ctx = null;
 const api = (...a) => ctx.api(...a);
@@ -45,17 +69,35 @@ const loadJobs = () => { try { const v = JSON.parse(localStorage.getItem(jobsKey
 const saveJobs = () => { try { localStorage.setItem(jobsKey, JSON.stringify(jobs)); } catch {} };
 const nowSec = () => (Date.now() + offset) / 1000;
 const DAY_SEC = 86400;
+const MAX_ZIP = 50 * 1024 * 1024;
+const MAX_ZIP_FA = '۵۰ مگابایت';
+const MAX_ASSET_BYTES = 10 * 1024 * 1024;
 
 async function deleteLocalArtifacts(id) {
   for (const k of ['pack', 'logo', 'font', 'result']) {
     try { await idb.del(`${id}:${k}`); } catch {}
   }
   try { await idb.del(`meta:${id}`); } catch {}
+  volatileResults.delete(id);
   const oldUrl = previewUrls.get(id);
   if (oldUrl) { URL.revokeObjectURL(oldUrl); previewUrls.delete(id); }
 }
 
 // Browser-only originals/results are removed after 24h too. Server/D1 cleanup is authoritative.
+async function restoreLocalJobsFromIdb() {
+  const known = new Set(jobs.map((j) => j.id));
+  try {
+    for (const key of await idb.keys()) {
+      if (typeof key !== 'string' || !key.startsWith('meta:')) continue;
+      const meta = await idb.get(key);
+      if (!meta || meta.owner_id !== me?.id || !meta.job?.id || known.has(meta.job.id)) continue;
+      jobs.push(meta.job);
+      known.add(meta.job.id);
+    }
+    saveJobs();
+  } catch (e) { console.warn('could not restore local jobs list', e); }
+}
+
 async function pruneExpiredLocalJobs() {
   const cutoff = nowSec() - DAY_SEC;
   const expiredIds = new Set();
@@ -63,6 +105,11 @@ async function pruneExpiredLocalJobs() {
     const raw = Number(j.created_at || 0);
     const createdSec = raw > 1e12 ? raw / 1000 : (raw || Number(j.created || 0) / 1000);
     if (createdSec > 0 && createdSec <= cutoff) expiredIds.add(j.id);
+    // Protect against a deleted account being recreated with the same username on this browser.
+    try {
+      const meta = await idb.get(`meta:${j.id}`);
+      if (meta?.owner_id && me?.id && meta.owner_id !== me.id) expiredIds.add(j.id);
+    } catch {}
   }
   // Also find expired artifacts whose localStorage job-list entry was cleared.
   try {
@@ -82,6 +129,20 @@ async function pruneExpiredLocalJobs() {
   return true;
 }
 
+const seenJobs = new Set();
+const ICON_ZIP = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M10 12h2m-2 3h2m-2 3h2"/></svg>';
+const ICON_OK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
+const ICON_WARN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8v5m0 3.5v.01M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>';
+const ICON_DL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0-4-4m4 4 4-4M5 20h14"/></svg>';
+const ICON_TRASH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>';
+const retentionLabel = (createdMs) => {
+  const left = Math.floor(createdMs / 1000 + DAY_SEC - nowSec());
+  return left <= 0 ? 'در حال حذف خودکار…' : `حذف خودکار تا ${fmtRemaining(left)} دیگر`;
+};
+function refreshRetentionLabels() {
+  document.querySelectorAll('.ret[data-created]').forEach((el) => { el.textContent = retentionLabel(Number(el.dataset.created)); });
+}
+
 function fmtRemaining(sec) {
   if (sec <= 0) return 'تمام شده';
   const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
@@ -95,20 +156,21 @@ export function start(c) { ctx = c; enterApp(c.data).catch((e) => { console.erro
 export function stop() {
   clearInterval(tickTimer); clearInterval(retentionTimer); clearTimeout(pollTimer);
   for (const u of previewUrls.values()) URL.revokeObjectURL(u);
-  previewUrls.clear(); me = null;
+  previewUrls.clear(); seenJobs.clear(); me = null;
 }
 async function enterApp(data) {
   me = data.user; offset = data.now * 1000 - Date.now();
   jobsKey = 'jobs:' + me.username; jobs = loadJobs();
   for (const j of jobs) if (j.built === undefined) j.built = false;
+  await restoreLocalJobsFromIdb();
   await pruneExpiredLocalJobs();
   $('uname').textContent = me.username; $('avatar').textContent = me.username[0] || '?';
-  setupUpload();
+  setupUpload(); setupFilePickers();
   renderStatus(); await render(); poll();
   clearInterval(tickTimer); tickTimer = setInterval(renderStatus, 20000);
   clearInterval(retentionTimer);
   retentionTimer = setInterval(async () => {
-    if (await pruneExpiredLocalJobs()) await render();
+    if (await pruneExpiredLocalJobs()) await render(); else refreshRetentionLabels();
   }, 60000);
   const support = document.querySelector('[data-support]');
   if (support) support.onclick = () => {
@@ -116,7 +178,12 @@ async function enterApp(data) {
     const id = String(ctx?.data?.telegram_id || '').trim();
     if (!link && /^@?[A-Za-z0-9_]{4,32}$/.test(id)) link = 'https://t.me/' + id.replace(/^@/, '');
     let validTelegram = false;
-    try { const parsed = new URL(link); validTelegram = parsed.protocol === 'https:' && ['t.me', 'telegram.me'].includes(parsed.hostname.toLowerCase()); } catch {}
+    try {
+      const parsed = new URL(link);
+      validTelegram = !parsed.username && !parsed.password &&
+        (parsed.protocol === 'https:' && ['t.me', 'telegram.me'].includes(parsed.hostname.toLowerCase()) && parsed.pathname !== '/' ||
+         parsed.protocol === 'tg:' && ['resolve', 'join'].includes(parsed.hostname.toLowerCase()) && [...parsed.searchParams.values()].some((v) => /^[A-Za-z0-9_+-]{4,128}$/.test(v)));
+    } catch {}
     if (validTelegram) window.open(link, '_blank', 'noopener,noreferrer');
     else toast('راه ارتباطی تلگرام هنوز تنظیم نشده است');
   };
@@ -127,7 +194,7 @@ const BANNER = {
   exhausted: 'سهمیه‌ی پک شما تمام شده است. برای تمدید به تلگرام پیام بده.',
   disabled: 'حساب شما غیرفعال شده است. برای پیگیری به تلگرام پیام بده.',
 };
-const STATUS_LABEL = { active: 'فعال', expired: 'منقضی', exhausted: 'سهمیه تمام', disabled: 'غیرفعال' };
+const STATUS_LABEL = { active: 'اشتراک فعال', expired: 'منقضی', exhausted: 'سهمیه تمام', disabled: 'غیرفعال' };
 function curStatus() {
   if (!me) return 'disabled';
   if (me.status === 'active' && me.expires_at <= nowSec()) return 'expired';
@@ -169,12 +236,12 @@ async function render() {
   $('jobsCount').textContent = fa(jobs.length);
   for (const u of previewUrls.values()) URL.revokeObjectURL(u);
   previewUrls.clear();
-  if (!jobs.length) { el.className = 'empty'; el.textContent = 'هنوز کاری نداری. اولین پکت را بساز ✨'; return; }
+  if (!jobs.length) { el.className = 'empty'; el.textContent = 'هنوز کاری نداری. فایل ZIP را آپلود کن و اولین پکت را بساز.'; return; }
   el.className = '';
   const parts = [], results = new Map();
   for (const j of jobs) {
     const u = ui.get(j.id) || {};
-    const res = await idb.get(j.id + ':result');
+    const res = await getLocalResult(j.id);
     results.set(j.id, res);
     if (res?.completed) j.built = true;
     const built = !!(j.built || res?.completed);
@@ -184,19 +251,29 @@ async function render() {
     const createdMs = created > 1e12 ? created : (created ? created * 1000 : Number(j.created || Date.now()));
     const canDownload = !!(res?.zip && built);
     const awaitingComplete = !!(res?.zip && !built);
-    parts.push(`<div class="job" data-id="${j.id}">
-      <div class="t"><b>${esc(j.name)}</b> ${badge(st, label)} <span class="mut">${new Date(createdMs).toLocaleString('fa-IR')}</span></div>
+    const isBuilding = !!u.building;
+    const spin = ['queued', 'analyzing', 'building'].includes(st);
+    const ico = spin ? '<span class="job-spin" aria-hidden="true"></span>' : built ? ICON_OK : (j.status === 'failed' || j.status === 'waiting_keys') ? ICON_WARN : ICON_ZIP;
+    const isNew = !seenJobs.has(j.id); seenJobs.add(j.id);
+    parts.push(`<div class="job${isNew ? ' enter' : ''}${built ? ' is-done' : ''}" data-id="${j.id}" data-st="${st}">
+      <div class="job-head">
+        <span class="job-ico ji-${st}">${ico}</span>
+        <div class="job-main"><b>${esc(j.name)}</b><span class="mut"><span>${new Date(createdMs).toLocaleString('fa-IR')}</span> · <span class="ret" data-created="${createdMs}">${retentionLabel(createdMs)}</span></span></div>
+        ${badge(st, label)}
+      </div>
       ${j.error && !built ? `<div class="err">${esc(j.error)}</div>` : ''}
-      ${j.notes ? `<div class="mut">${esc(j.notes)}</div>` : ''}
-      ${res?.preview ? `<img data-prev="${j.id}" alt="پیش‌نمایش پک ساخته‌شده">` : ''}
+      ${j.notes ? `<div class="mut job-notes">${esc(j.notes)}</div>` : ''}
+      ${res?.preview ? `<div class="job-preview"><span class="mut">پیش‌نمایش پک ساخته‌شده</span><img data-prev="${j.id}" alt="پیش‌نمایش پک ساخته‌شده"></div>` : ''}
       ${res?.previewError ? `<div class="mut preview-note">${esc(res.previewError)}</div>` : ''}
+      ${res?.storageWarning ? `<div class="mut preview-note">${esc(res.storageWarning)}</div>` : ''}
       ${res?.report ? `<details><summary>گزارش فایل‌ها</summary><table>${res.report.map((r) => `<tr><td dir="ltr">${esc(r.name)}</td><td>${r.skipped ? esc(r.skipped) : `${r.changed} تغییر · ${(r.size / 1024).toFixed(1)}KB ${r.errs?.length ? '<span class="err">' + esc(r.errs.join('; ')) + '</span>' : '✓'}`}</td></tr>`).join('')}</table></details>` : ''}
       <div class="acts">
-        ${canDownload ? `<button data-a="dl" data-id="${j.id}">دانلود ZIP</button>` : ''}
+        ${canDownload ? `<button class="act-dl" data-a="dl" data-id="${j.id}">${ICON_DL}<span>دانلود پک</span></button>` : ''}
         ${canDownload && res?.preview ? `<button class="sec" data-a="dlp" data-id="${j.id}">دانلود پیش‌نمایش</button>` : ''}
         ${awaitingComplete ? `<button data-a="complete" data-id="${j.id}">ثبت تکمیل و فعال‌سازی دانلود</button>` : ''}
-        ${['failed', 'waiting_keys'].includes(j.status) ? `<button class="sec" data-a="retry" data-id="${j.id}">تلاش مجدد</button>` : ''}
-        <button class="sec" data-a="del" data-id="${j.id}">حذف</button>
+        ${j.status === 'plan_ready' && j.error && !res?.zip ? `<button class="sec" data-a="retry-build" data-id="${j.id}">تلاش مجدد ساخت</button>` : ''}
+        ${['failed', 'waiting_keys'].includes(j.status) ? `<button class="sec" data-a="retry" data-id="${j.id}">تلاش مجدد تحلیل</button>` : ''}
+        ${isBuilding ? '<button class="sec" disabled>در حال ساخت…</button>' : `<button class="sec act-del" data-a="del" data-id="${j.id}">${ICON_TRASH}<span>حذف</span></button>`}
       </div>
     </div>`);
   }
@@ -212,7 +289,7 @@ async function render() {
 }
 
 function download(blob, name) {
-  if (!(blob instanceof Blob) || !blob.size) { toast('فایل خروجی در این مرورگر پیدا نشد؛ دوباره ساخت پک را اجرا کن'); return; }
+  if (!(blob instanceof Blob) || !blob.size) { toast('فایل خروجی در این مرورگر پیدا نشد؛ با فایل اصلی یک کار جدید بساز'); return; }
   const url = URL.createObjectURL(blob), a = document.createElement('a');
   a.href = url; a.download = name; a.rel = 'noopener';
   document.body.appendChild(a); a.click(); a.remove();
@@ -227,20 +304,23 @@ async function completeJob(j, result) {
   catch (e) {
     j.completePending = true;
     j.error = 'فایل ZIP ساخته شد، اما ارتباط با سرور برای ثبت نهایی برقرار نشد. دوباره تلاش کن.';
-    await idb.set(j.id + ':result', result);
+    try { await idb.set(j.id + ':result', result); volatileResults.delete(j.id); }
+    catch (storageErr) { volatileResults.set(j.id, result); console.warn('could not persist pending completion', storageErr); }
     saveJobs(); await render(); toast(j.error);
     return false;
   }
   if (!r.ok) {
     j.completePending = true;
     j.error = r.j?.error || 'ZIP ساخته شد، اما ثبت تکمیل در سرور انجام نشد. دوباره تلاش کن.';
-    await idb.set(j.id + ':result', result);
+    try { await idb.set(j.id + ':result', result); volatileResults.delete(j.id); }
+    catch (storageErr) { volatileResults.set(j.id, result); console.warn('could not persist pending completion', storageErr); }
     saveJobs(); await render(); toast(j.error);
     return false;
   }
   result.completed = true; result.completedAt = Date.now();
   delete result.previewError;
-  await idb.set(j.id + ':result', result);
+  try { await idb.set(j.id + ':result', result); volatileResults.delete(j.id); }
+  catch (storageErr) { volatileResults.set(j.id, result); console.warn('completion flag could not be persisted; server already counted this pack', storageErr); toast('پک ساخته شد؛ لطفاً ZIP را پیش از بستن صفحه دانلود کن.'); }
   j.built = true; j.completePending = false; j.error = '';
   saveJobs(); await refreshMe(); await render();
   toast('پک با موفقیت ساخته و ثبت شد ✓');
@@ -250,23 +330,67 @@ async function completeJob(j, result) {
 $('jobs').addEventListener('click', async (e) => {
   const b = e.target.closest('button'); if (!b) return;
   const id = b.dataset.id, j = jobs.find((x) => x.id === id); if (!j) return;
-  if (b.dataset.a === 'dl') { const r = await idb.get(id + ':result'); download(r?.zip, safeName(j.name) + '_new.zip'); }
-  if (b.dataset.a === 'dlp') { const r = await idb.get(id + ':result'); download(r?.preview, safeName(j.name) + '_preview.png'); }
-  if (b.dataset.a === 'complete') { const r = await idb.get(id + ':result'); await completeJob(j, r); }
+  if (b.dataset.a === 'dl') { const r = await getLocalResult(id); download(r?.zip, safeName(j.name) + '_new.zip'); }
+  if (b.dataset.a === 'dlp') { const r = await getLocalResult(id); download(r?.preview, safeName(j.name) + '_preview.png'); }
+  if (b.dataset.a === 'complete') {
+    try { const r = await getLocalResult(id); await completeJob(j, r); }
+    catch (err) { console.error(err); toast('ثبت تکمیل انجام نشد؛ اتصال و فضای ذخیره‌سازی مرورگر را بررسی کن'); }
+  }
+  if (b.dataset.a === 'retry-build') {
+    ui.delete(id); j.error = ''; saveJobs(); await render();
+    await buildJob(j);
+  }
   if (b.dataset.a === 'retry') {
-    const r = await api(`/api/jobs/${id}/retry`, { method: 'POST' });
+    let r;
+    try { r = await api(`/api/jobs/${id}/retry`, { method: 'POST' }); }
+    catch { toast('ارتباط با سرور برقرار نشد؛ تلاش مجدد انجام نشد'); return; }
     if (!r.ok) { toast(r.j.error || 'خطا'); refreshMe(); return; }
     j.status = 'queued'; j.error = ''; saveJobs(); render(); poll(); refreshMe();
   }
   if (b.dataset.a === 'del') {
+    if (ui.get(id)?.building) { toast('تا پایان ساخت پک امکان حذف وجود ندارد'); return; }
     if (!confirm('این کار حذف شود؟')) return;
-    const dr = await api(`/api/jobs/${id}`, { method: 'DELETE' }).catch(() => null);
-    if (dr && !dr.ok && dr.status !== 404) { toast(dr.j.error || 'حذف نشد'); return; }
+    let dr;
+    try { dr = await api(`/api/jobs/${id}`, { method: 'DELETE' }); }
+    catch { toast('ارتباط با سرور برقرار نشد؛ کار حذف نشد'); return; }
+    if (!dr.ok && dr.status !== 404) { toast(dr.j.error || 'حذف نشد'); return; }
     refreshMe();
     await deleteLocalArtifacts(id);
+    const card = document.querySelector(`.job[data-id="${id}"]`);
+    if (card) { card.classList.add('leaving'); await new Promise((r) => setTimeout(r, 280)); }
+    seenJobs.delete(id);
     jobs = jobs.filter((x) => x.id !== id); saveJobs(); render();
   }
 });
+
+// ---------- small file pickers (logo / font) ----------
+function setupFilePickers() {
+  for (const [inputId, nameId] of [['logoFile', 'logoFileName'], ['fontFile', 'fontFileName']]) {
+    const input = $(inputId), label = $(nameId);
+    if (!input || !label || input.dataset.ready) continue;
+    input.dataset.ready = '1';
+    input.addEventListener('change', () => {
+      const f = input.files?.[0];
+      if (!f) { label.textContent = 'فایلی انتخاب نشده'; label.classList.remove('has-file'); return; }
+      const isFont = inputId === 'fontFile';
+      const ext = (f.name.split('.').pop() || '').toLowerCase();
+      const allowed = isFont ? ['ttf', 'otf', 'woff', 'woff2'].includes(ext)
+        : (['png', 'jpg', 'jpeg', 'webp'].includes(ext) && (!f.type || ['image/png', 'image/jpeg', 'image/webp'].includes(f.type)));
+      if (!allowed) {
+        input.value = ''; label.textContent = 'فایلی انتخاب نشده'; label.classList.remove('has-file');
+        toast(isFont ? 'فرمت فونت باید TTF، OTF، WOFF یا WOFF2 باشد' : 'فرمت لوگو باید PNG، JPG یا WebP باشد');
+        return;
+      }
+      if (f.size > MAX_ASSET_BYTES) {
+        input.value = ''; label.textContent = 'فایلی انتخاب نشده'; label.classList.remove('has-file');
+        toast('حجم فایل لوگو یا فونت نباید بیشتر از ۱۰ مگابایت باشد');
+        return;
+      }
+      label.textContent = f.name; label.classList.add('has-file');
+      if (isFont && $('font')) $('font').value = 'custom';
+    });
+  }
+}
 
 // ---------- upload interactions ----------
 function setupUpload() {
@@ -276,7 +400,7 @@ function setupUpload() {
 
   const resetFile = (message) => {
     input.value = '';
-    name.textContent = 'فقط فایل ZIP · حداکثر ۲۰ مگابایت';
+    name.textContent = `فقط فایل ZIP · حداکثر ${MAX_ZIP_FA}`;
     if (message) toast(message);
   };
   const acceptFile = (file) => {
@@ -285,8 +409,8 @@ function setupUpload() {
       resetFile('فقط فایل ZIP قابل قبول است');
       return false;
     }
-    if (file.size > 20_000_000) {
-      resetFile('حجم فایل ZIP نباید بیشتر از ۲۰ مگابایت باشد');
+    if (file.size > MAX_ZIP) {
+      resetFile(`حجم فایل ZIP نباید بیشتر از ${MAX_ZIP_FA} باشد`);
       return false;
     }
     name.textContent = `${file.name} · ${(file.size / 1024 / 1024).toFixed(2)} MB`;
@@ -307,7 +431,7 @@ function setupUpload() {
       const file = [...(e.dataTransfer?.files || [])][0];
       if (!file) return;
       if (!/\.zip$/i.test(file.name)) { resetFile('فقط فایل ZIP قابل قبول است'); return; }
-      if (file.size > 20_000_000) { resetFile('حجم فایل ZIP نباید بیشتر از ۲۰ مگابایت باشد'); return; }
+      if (file.size > MAX_ZIP) { resetFile(`حجم فایل ZIP نباید بیشتر از ${MAX_ZIP_FA} باشد`); return; }
       try {
         const dt = new DataTransfer();
         dt.items.add(file);
@@ -320,6 +444,38 @@ function setupUpload() {
   }
 }
 
+// Keep AI vision payloads under the Worker/D1 request budget, even for unusually detailed packs.
+async function shrinkAiImages(images) {
+  const sizeOf = (arr) => arr.reduce((n, x) => n + String(x || '').length, 0);
+  if (sizeOf(images) <= 1_150_000) return images;
+  if (typeof createImageBitmap !== 'function') throw new Error('حجم تصاویر تحلیل زیاد است؛ مرورگر را به‌روز کن و دوباره تلاش کن');
+  let current = images;
+  for (const [maxDim, quality] of [[192, 0.58], [160, 0.48]]) {
+    const next = [];
+    for (const dataUrl of current) {
+      const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+      if (!match) throw new Error('یکی از تصاویر تحلیل قابل فشرده‌سازی نیست');
+      const bin = atob(match[2]), bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const bmp = await createImageBitmap(new Blob([bytes], { type: match[1] }));
+      try {
+        const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(bmp.width * scale));
+        canvas.height = Math.max(1, Math.round(bmp.height * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('فشرده‌سازی تصاویر تحلیل در این مرورگر ممکن نیست');
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+        next.push(canvas.toDataURL('image/jpeg', quality));
+      } finally { bmp.close?.(); }
+    }
+    current = next;
+    if (sizeOf(current) <= 1_250_000) return current;
+  }
+  throw new Error('حجم تصاویر تحلیل هنوز زیاد است؛ یک پک کوچک‌تر انتخاب کن');
+}
+
 // ---------- create job ----------
 const val = (id) => $(id).value;
 let busyCreating = false;
@@ -328,32 +484,72 @@ $('go').onclick = async () => {
   const settings = { brand: val('brand'), logoText: val('logoText'), soldText: val('soldText'), font: val('font'), remove: val('remove'), brandScale: +val('brandScale') || 100, logoScale: +val('logoScale') || 100, soldScale: +val('soldScale') || 100, italic: $('italic').checked, logoInvert: $('logoInvert').checked, dedupe: $('dedupe').checked, notes: val('notes') };
   const logoFile = $('logoFile').files[0] || null, fontFile = $('fontFile').files[0] || null;
   const msg = (t) => { $('msg').textContent = t; };
+  if (busyCreating) return;
   if (curStatus() !== 'active') return msg(BANNER[curStatus()] || 'اجازه‌ی استفاده نداری');
   if (!f) return msg('اول فایل zip را انتخاب کن');
   if (!settings.brand && !settings.logoText && !logoFile && !settings.soldText) return msg('حداقل یکی از اسم، لوگو یا متن فروخته‌شد را پر کن');
-  if (f.size > 20_000_000) return msg('حجم zip بیش از ۲۰ مگابایت است');
+  if (f.size > MAX_ZIP) return msg(`حجم zip بیش از ${MAX_ZIP_FA} است`);
+  if (settings.font === 'custom' && !fontFile) return msg('برای فونت دلخواه، فایل فونت را انتخاب کن');
+  if (logoFile && (logoFile.size > MAX_ASSET_BYTES || !['image/png','image/jpeg','image/webp'].includes(logoFile.type) && !/\.(png|jpe?g|webp)$/i.test(logoFile.name))) return msg('تصویر لوگو باید PNG، JPG یا WebP و حداکثر ۱۰ مگابایت باشد');
+  if (fontFile && (fontFile.size > MAX_ASSET_BYTES || !/\.(ttf|otf|woff2?)$/i.test(fontFile.name))) return msg('فایل فونت باید TTF، OTF، WOFF یا WOFF2 و حداکثر ۱۰ مگابایت باشد');
   busyCreating = true; $('go').disabled = true;
+  let stagedId = null, serverConfirmed = false, preserveStaged = false;
   try {
     msg('در حال خواندن پک…');
     const buf = await f.arrayBuffer();
     const entries = await readPack(buf);
     msg('در حال تحلیل ساختار…');
-    const { cands, images, frameImages } = await analyse(entries);
+    const { cands, images: rawImages, frameImages } = await analyse(entries);
     if (!cands.length) throw new Error('در این پک متن یا لوگوی قابل‌تشخیص پیدا نشد');
+    const images = await shrinkAiImages(rawImages);
     msg('ارسال برای هوش مصنوعی…');
-    const body = { request: { brand: settings.brand, logoText: settings.logoText, hasLogoImage: !!logoFile, soldText: settings.soldText, notes: settings.notes },
-      summary: { frameImages, candidates: cands.map((c) => ({ sig: c.sig, files: c.files, shapes: c.shapes, w: c.w, h: c.h, fill: c.fill, img: c.img })) }, images };
-    const r = await api('/api/jobs', { method: 'POST', body: JSON.stringify(body) });
-    if (!r.ok) { if (r.status === 403) refreshMe(); throw new Error(r.j.error || 'خطای سرور'); }
-    const jid = r.j.id;
+    const jid = crypto.randomUUID().replace(/-/g, '');
+    stagedId = jid;
+    const localCreatedAt = Math.floor(nowSec());
+    const localJob = { id: jid, name: f.name, created: Date.now(), created_at: localCreatedAt, status: 'queued', settings, built: false };
+    // Persist browser-only source files first. If storage is unavailable, no server reservation is created.
     await idb.set(jid + ':pack', buf);
     if (logoFile) await idb.set(jid + ':logo', logoFile);
     if (fontFile) await idb.set(jid + ':font', fontFile);
-    const createdAt = Number(r.j.created_at) || nowSec();
-    await idb.set('meta:' + jid, { owner: me.username, created_at: createdAt });
-    jobs.unshift({ id: jid, name: f.name, created: Date.now(), created_at: createdAt, status: 'queued', settings, built: false });
-    saveJobs(); msg('ثبت شد. می‌توانی صفحه را ببندی ✓'); render(); poll(); refreshMe();
-  } catch (e) { msg('خطا: ' + e.message); console.error(e); }
+    await idb.set('meta:' + jid, { owner: me.username, owner_id: me.id, created_at: localCreatedAt, job: localJob });
+    const body = { id: jid, request: { brand: settings.brand, logoText: settings.logoText, hasLogoImage: !!logoFile, soldText: settings.soldText, notes: settings.notes },
+      summary: { frameImages, candidates: cands.map((c) => ({ sig: c.sig, files: c.files, shapes: c.shapes, w: c.w, h: c.h, fill: c.fill, img: c.img })) }, images };
+    let r;
+    try { r = await api('/api/jobs', { method: 'POST', body: JSON.stringify(body) }); }
+    catch { r = null; }
+    if (!r?.ok) {
+      // A timeout/5xx can happen after D1 accepted the job. Probe using the client-generated ID.
+      if (r?.j?.code === 'duplicate') {
+        await deleteLocalArtifacts(jid); stagedId = null;
+        throw new Error(r.j.error || 'شناسه کار تکراری است؛ دوباره تلاش کن');
+      }
+      const probe = await api('/api/jobs/' + jid).catch(() => null);
+      if (probe?.ok) r = { ok: true, j: { id: jid, created_at: probe.j.created_at } };
+      else if (probe?.status === 404 || (r && r.status >= 400 && r.status < 500)) {
+        await deleteLocalArtifacts(jid); stagedId = null;
+        if (r?.status === 403) refreshMe();
+        throw new Error(r?.j?.error || 'کار در سرور ثبت نشد؛ دوباره تلاش کن');
+      } else {
+        preserveStaged = true;
+        if (!jobs.some((x) => x.id === jid)) jobs.unshift(localJob);
+        saveJobs();
+        throw new Error('وضعیت ثبت به‌دلیل قطعی ارتباط مشخص نشد؛ فایل‌های اصلی نگهداری شدند. چند لحظه بعد صفحه را تازه کن.');
+      }
+    }
+    serverConfirmed = true;
+    const createdAt = Number(r.j.created_at) || localCreatedAt;
+    localJob.created_at = createdAt;
+    if (!jobs.some((x) => x.id === jid)) jobs.unshift(localJob);
+    saveJobs();
+    try {
+      const meta = await idb.get('meta:' + jid);
+      if (meta) { meta.created_at = createdAt; meta.job = localJob; await idb.set('meta:' + jid, meta); }
+    } catch (e) { console.warn('job metadata update deferred; IndexedDB recovery will use its original record', e); }
+    msg(r.j.queue_pending ? 'ثبت شد؛ پردازش در صف بازیابی قرار گرفت ✓' : 'ثبت شد. می‌توانی صفحه را ببندی ✓'); render(); poll(); refreshMe();
+  } catch (e) {
+    if (stagedId && !serverConfirmed && !preserveStaged) await deleteLocalArtifacts(stagedId).catch(() => {});
+    msg('خطا: ' + e.message); console.error(e);
+  }
   busyCreating = false; renderStatus();
 };
 
@@ -388,7 +584,7 @@ async function buildJob(j) {
   ui.set(j.id, { building: true, tried: true, text: 'در حال ساخت فایل نهایی…' });
   await render();
   try {
-    let existing = await idb.get(j.id + ':result');
+    let existing = await getLocalResult(j.id);
     if (existing?.zip && !existing.completed) {
       await completeJob(j, existing);
       return;
@@ -412,7 +608,8 @@ async function buildJob(j) {
 
     // Save ZIP before optional preview rendering, so a preview error cannot destroy the result.
     const result = { zip: blob, preview: null, report, at: Date.now(), completed: false, previewError: '' };
-    await idb.set(j.id + ':result', result);
+    try { await idb.set(j.id + ':result', result); volatileResults.delete(j.id); }
+    catch (storageErr) { result.storageWarning = 'فضای ذخیره‌سازی مرورگر کافی نیست؛ ZIP فقط تا زمانی که این صفحه باز است نگهداری می‌شود. آن را همین حالا دانلود کن.'; volatileResults.set(j.id, result); console.warn('IndexedDB is full; keeping ZIP in memory', storageErr); }
     j.error = ''; saveJobs();
 
     try {
@@ -423,7 +620,8 @@ async function buildJob(j) {
       result.previewError = 'ساخت پیش‌نمایش ناموفق بود: ' + String(previewErr?.message || previewErr).slice(0, 180);
       console.warn('preview generation failed; ZIP is preserved', previewErr);
     }
-    await idb.set(j.id + ':result', result);
+    try { await idb.set(j.id + ':result', result); volatileResults.delete(j.id); }
+    catch (storageErr) { volatileResults.set(j.id, result); console.warn('preview could not be persisted; ZIP remains in memory', storageErr); }
     await completeJob(j, result);
   } catch (e) {
     j.error = 'ساخت ناموفق: ' + (e?.message || e);

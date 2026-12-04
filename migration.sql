@@ -1,4 +1,12 @@
--- No manual ALTER is required for this release.
--- On first request the Worker checks PRAGMA table_info(jobs) and adds counted_token
--- only when it is missing, avoiding SQLite duplicate-column errors.
-SELECT 'Worker will apply the required D1 schema update automatically' AS migration_status;
+-- Emoji Rebrander v4+ migration note
+-- Do not run ALTER TABLE statements manually.
+-- The Worker applies idempotent D1 migrations on its first request:
+--   * jobs.user_id, jobs.counted, jobs.counted_token
+--   * users.pass_hash, enabled, duration_sec, pack_limit, packs_used,
+--     last_login, last_used, note, created_at, expires_at (when missing)
+--   * one-time legacy data copy from active/duration_seconds/quota/used
+--   * drops legacy job triggers that updated obsolete used/reserved counters
+-- Existing legacy password hashes that are not in the current p1$ format
+-- cannot be safely converted. The admin panel flags those accounts so the
+-- administrator can reset their passwords once.
+SELECT 'Worker-managed migration; no manual SQL is required.' AS migration_status;
