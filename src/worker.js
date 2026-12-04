@@ -5,6 +5,18 @@
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const now = () => Math.floor(Date.now() / 1000);
+// Older builds may have stored created_at in milliseconds. Normalize both formats
+// before applying the 24-hour retention rule.
+const epochSeconds = (value) => {
+  const n = Number(value || 0);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return n > 1e12 ? Math.floor(n / 1000) : Math.floor(n);
+};
+const jobExpired = (createdAt, current = now()) => {
+  const created = epochSeconds(createdAt);
+  return created > 0 && created <= current - 86400;
+};
+const JOB_CREATED_SECONDS_SQL = "(CASE WHEN created_at > 1000000000000 THEN CAST(created_at / 1000 AS INTEGER) ELSE created_at END)";
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
 const json = (o, status = 200, extra = {}) => new Response(JSON.stringify(o), { status, headers: { ...JSON_HEADERS, ...extra } });
 const uid = () => crypto.randomUUID().replace(/-/g, '');
@@ -191,8 +203,8 @@ async function runJob(env, id) {
   if (!claim.meta?.changes) return;
   const job = await env.DB.prepare('SELECT * FROM jobs WHERE id=?').bind(id).first();
   if (!job) return;
-  if (Number(job.created_at) <= now() - 86400) {
-    await env.DB.prepare('DELETE FROM jobs WHERE id=? AND created_at<=?').bind(id, now() - 86400).run();
+  if (jobExpired(job.created_at)) {
+    await env.DB.prepare(`DELETE FROM jobs WHERE id=? AND ${JOB_CREATED_SECONDS_SQL}<=?`).bind(id, now() - 86400).run();
     return;
   }
   const owner = await env.DB.prepare('SELECT enabled,expires_at FROM users WHERE id=?').bind(job.user_id).first();
@@ -554,8 +566,11 @@ async function handle(req, env) {
     const request = { brand: str(b.request?.brand, 80), logoText: str(b.request?.logoText, 30), hasLogoImage: !!b.request?.hasLogoImage, soldText: str(b.request?.soldText, 80), notes: str(b.request?.notes, 400) };
     // A client-generated cryptographically random ID lets the browser persist the original files
     // before reserving quota; the server still validates ownership on every later operation.
-    const requestedId = str(b.id, 32);
-    const id = /^[a-f0-9]{32}$/.test(requestedId) ? requestedId : uid();
+    const requestedId = String(b.id ?? '').trim().toLowerCase();
+    if (requestedId && !/^[a-f0-9]{32}$/.test(requestedId)) {
+      return json({ error: 'شناسه درخواست معتبر نیست؛ صفحه را تازه کن و دوباره تلاش کن', code: 'invalid_job_id' }, 400);
+    }
+    const id = requestedId || uid();
     const t = now();
     const maxPerDay = clampInt(await getSetting(env, 'max_jobs_per_day', '200'), 1, 100000, 200);
     const day = 'day:' + new Date().toISOString().slice(0, 10);
@@ -602,7 +617,11 @@ async function handle(req, env) {
     if (!u) return AUTH_ERR();
     const id = completeMatch[1];
     const job = await env.DB.prepare('SELECT id,status,counted,created_at FROM jobs WHERE id=? AND user_id=?').bind(id, u.id).first();
-    if (!job || Number(job.created_at) <= now() - 86400) return json({ error: 'کار پیدا نشد یا بیش از ۲۴ ساعت از ساخت آن گذشته است', code: 'not_found' }, 404);
+    if (!job) return json({ error: 'رکورد این کار در سرور پیدا نشد؛ شناسه مرورگر و سرور را بررسی کن', code: 'not_found' }, 404);
+    if (jobExpired(job.created_at)) {
+      await env.DB.prepare(`DELETE FROM jobs WHERE id=? AND user_id=? AND ${JOB_CREATED_SECONDS_SQL}<=?`).bind(id, u.id, now() - 86400).run();
+      return json({ error: 'مهلت نگهداری این کار تمام شده است (۲۴ ساعت)', code: 'expired' }, 410);
+    }
     if (job.counted) return json({ ok: true, already_counted: true });
     if (job.status !== 'plan_ready') return json({ error: 'تحلیل پک هنوز آماده نیست', code: 'not_ready' }, 409);
     const token = uid(), t = now();
@@ -624,7 +643,11 @@ async function handle(req, env) {
     if (!u) return AUTH_ERR();
     const id = mm[1], sub = mm[2];
     const j = await env.DB.prepare('SELECT id,status,progress,plan,error,attempts,created_at,updated_at,counted FROM jobs WHERE id=? AND user_id=?').bind(id, u.id).first();
-    if (!j || Number(j.created_at) <= now() - 86400) return json({ error: 'کار پیدا نشد یا بیش از ۲۴ ساعت از ساخت آن گذشته است', code: 'not_found' }, 404);
+    if (!j) return json({ error: 'رکورد این کار در سرور پیدا نشد؛ شناسه مرورگر و سرور را بررسی کن', code: 'not_found' }, 404);
+    if (jobExpired(j.created_at)) {
+      await env.DB.prepare(`DELETE FROM jobs WHERE id=? AND user_id=? AND ${JOB_CREATED_SECONDS_SQL}<=?`).bind(id, u.id, now() - 86400).run();
+      return json({ error: 'مهلت نگهداری این کار تمام شده است (۲۴ ساعت)', code: 'expired' }, 410);
+    }
     if (!sub && m === 'GET') return json({ ...j, plan: j.plan ? JSON.parse(j.plan) : null });
     if (!sub && m === 'DELETE') {
       // Re-check status inside the DELETE itself to close the race with Queue/Cron transitions.
@@ -857,9 +880,9 @@ export default {
     const t = now();
     // retry jobs that were waiting for keys (also stuck 'queued'/'analyzing' > 10 min), only for enabled users
     const stale = t - 600, cutoff = t - 86400;
-    const { results } = await env.DB.prepare("SELECT id FROM jobs WHERE (status='waiting_keys' OR (status IN ('queued','analyzing') AND updated_at<?)) AND created_at>? AND user_id IN (SELECT id FROM users WHERE enabled=1 AND expires_at>?) LIMIT 20").bind(stale, cutoff, t).all();
+    const { results } = await env.DB.prepare(`SELECT id FROM jobs WHERE (status='waiting_keys' OR (status IN ('queued','analyzing') AND updated_at<?)) AND ${JOB_CREATED_SECONDS_SQL}>? AND user_id IN (SELECT id FROM users WHERE enabled=1 AND expires_at>?) LIMIT 20`).bind(stale, cutoff, t).all();
     for (const r of results) {
-      const moved = await env.DB.prepare("UPDATE jobs SET status='queued', updated_at=? WHERE id=? AND created_at>? AND (status='waiting_keys' OR (status IN ('queued','analyzing') AND updated_at<?))")
+      const moved = await env.DB.prepare(`UPDATE jobs SET status='queued', updated_at=? WHERE id=? AND ${JOB_CREATED_SECONDS_SQL}>? AND (status='waiting_keys' OR (status IN ('queued','analyzing') AND updated_at<?))`)
         .bind(t, r.id, cutoff, stale).run();
       if (!moved.meta?.changes) continue;
       try { await env.QUEUE.send({ id: r.id }); }
@@ -870,7 +893,7 @@ export default {
     }
     // Privacy/retention: remove each user's job metadata and AI plan after 24 hours.
     // The browser separately removes the original ZIP and generated output from IndexedDB.
-    await env.DB.prepare('DELETE FROM jobs WHERE created_at<=?').bind(t - 86400).run();
+    await env.DB.prepare(`DELETE FROM jobs WHERE ${JOB_CREATED_SECONDS_SQL}>0 AND ${JOB_CREATED_SECONDS_SQL}<=?`).bind(t - 86400).run();
     await env.DB.prepare('DELETE FROM rl WHERE reset_at<?').bind(t).run();
   },
 };

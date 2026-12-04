@@ -28,7 +28,7 @@ function toast(t) {
 // ---------- api ----------
 let silent401 = false, pub = {}, app = null, vendorsLoaded = false;
 async function api(path, opts = {}) {
-  const r = await fetch(path, { ...opts, credentials: 'same-origin', headers: { ...(opts.body ? { 'content-type': 'application/json' } : {}), ...(opts.headers || {}) } });
+  const r = await fetch(path, { cache: 'no-store', ...opts, credentials: 'same-origin', headers: { ...(opts.body ? { 'content-type': 'application/json' } : {}), ...(opts.headers || {}) } });
   let j = {}; try { j = await r.json(); } catch {}
   if (r.status === 401 && j.code === 'auth' && !silent401) showLogin('نشست تو تمام شد؛ دوباره وارد شو');
   return { ok: r.ok, status: r.status, j };

@@ -59,6 +59,17 @@ let ctx = null;
 const api = (...a) => ctx.api(...a);
 const toast = (t) => ctx.toast(t);
 
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function apiWithNotFoundRetry(path, opts, attempts = 3) {
+  let response;
+  for (let i = 0; i < attempts; i++) {
+    response = await api(path, opts);
+    if (response.status !== 404 || i === attempts - 1) return response;
+    await wait(250 * (i + 1));
+  }
+  return response;
+}
+
 // ---------- state ----------
 let me = null, offset = 0;           // offset = server time - local time (ms)
 let jobs = [], jobsKey = 'jobs';
@@ -81,6 +92,42 @@ async function deleteLocalArtifacts(id) {
   volatileResults.delete(id);
   const oldUrl = previewUrls.get(id);
   if (oldUrl) { URL.revokeObjectURL(oldUrl); previewUrls.delete(id); }
+}
+
+// Reconcile the browser's staged job ID with the canonical ID returned by the Worker.
+// Older deployments may generate their own ID; without this move the browser polls a
+// different ID and gets a misleading "not found / 24 hours" error.
+async function rekeyLocalJob(fromId, toId, job) {
+  if (!fromId || !toId || fromId === toId) return;
+  if (!/^[a-f0-9]{32}$/.test(String(toId))) throw new Error('شناسه کار برگشتی از سرور معتبر نیست');
+  for (const suffix of [':pack', ':logo', ':font', ':result']) {
+    const value = await idb.get(fromId + suffix);
+    if (value !== undefined) {
+      await idb.set(toId + suffix, value);
+      await idb.del(fromId + suffix);
+    }
+  }
+  const meta = await idb.get('meta:' + fromId);
+  if (meta) {
+    meta.created_at = Number(job?.created_at || meta.created_at || 0);
+    meta.job = { ...(meta.job || {}), ...(job || {}), id: toId };
+    await idb.set('meta:' + toId, meta);
+    await idb.del('meta:' + fromId);
+  }
+  if (volatileResults.has(fromId)) {
+    volatileResults.set(toId, volatileResults.get(fromId));
+    volatileResults.delete(fromId);
+  }
+  const oldPreview = previewUrls.get(fromId);
+  if (oldPreview) {
+    URL.revokeObjectURL(oldPreview);
+    previewUrls.delete(fromId);
+  }
+  if (ui.has(fromId)) { ui.set(toId, ui.get(fromId)); ui.delete(fromId); }
+  if (seenJobs.has(fromId)) { seenJobs.delete(fromId); seenJobs.add(toId); }
+  for (const item of jobs) if (item.id === fromId) item.id = toId;
+  if (job) job.id = toId;
+  saveJobs();
 }
 
 // Browser-only originals/results are removed after 24h too. Server/D1 cleanup is authoritative.
@@ -300,7 +347,7 @@ const safeName = (n) => String(n || '').replace(/\.zip$/i, '').replace(/[^\w\-؀
 async function completeJob(j, result) {
   if (!result?.zip) { toast('فایل ZIP پیدا نشد'); return false; }
   let r;
-  try { r = await api(`/api/jobs/${j.id}/complete`, { method: 'POST' }); }
+  try { r = await apiWithNotFoundRetry(`/api/jobs/${j.id}/complete`, { method: 'POST' }, 3); }
   catch (e) {
     j.completePending = true;
     j.error = 'فایل ZIP ساخته شد، اما ارتباط با سرور برای ثبت نهایی برقرار نشد. دوباره تلاش کن.';
@@ -356,6 +403,7 @@ $('jobs').addEventListener('click', async (e) => {
     if (!dr.ok && dr.status !== 404) { toast(dr.j.error || 'حذف نشد'); return; }
     refreshMe();
     await deleteLocalArtifacts(id);
+    if (j.storage_id && j.storage_id !== id) await deleteLocalArtifacts(j.storage_id);
     const card = document.querySelector(`.job[data-id="${id}"]`);
     if (card) { card.classList.add('leaving'); await new Promise((r) => setTimeout(r, 280)); }
     seenJobs.delete(id);
@@ -503,7 +551,8 @@ $('go').onclick = async () => {
     if (!cands.length) throw new Error('در این پک متن یا لوگوی قابل‌تشخیص پیدا نشد');
     const images = await shrinkAiImages(rawImages);
     msg('ارسال برای هوش مصنوعی…');
-    const jid = crypto.randomUUID().replace(/-/g, '');
+    let jid = crypto.randomUUID().replace(/-/g, '').toLowerCase();
+    const requestedJid = jid;
     stagedId = jid;
     const localCreatedAt = Math.floor(nowSec());
     const localJob = { id: jid, name: f.name, created: Date.now(), created_at: localCreatedAt, status: 'queued', settings, built: false };
@@ -512,7 +561,7 @@ $('go').onclick = async () => {
     if (logoFile) await idb.set(jid + ':logo', logoFile);
     if (fontFile) await idb.set(jid + ':font', fontFile);
     await idb.set('meta:' + jid, { owner: me.username, owner_id: me.id, created_at: localCreatedAt, job: localJob });
-    const body = { id: jid, request: { brand: settings.brand, logoText: settings.logoText, hasLogoImage: !!logoFile, soldText: settings.soldText, notes: settings.notes },
+    const body = { id: requestedJid, request: { brand: settings.brand, logoText: settings.logoText, hasLogoImage: !!logoFile, soldText: settings.soldText, notes: settings.notes },
       summary: { frameImages, candidates: cands.map((c) => ({ sig: c.sig, files: c.files, shapes: c.shapes, w: c.w, h: c.h, fill: c.fill, img: c.img })) }, images };
     let r;
     try { r = await api('/api/jobs', { method: 'POST', body: JSON.stringify(body) }); }
@@ -536,7 +585,43 @@ $('go').onclick = async () => {
         throw new Error('وضعیت ثبت به‌دلیل قطعی ارتباط مشخص نشد؛ فایل‌های اصلی نگهداری شدند. چند لحظه بعد صفحه را تازه کن.');
       }
     }
+    // The Worker is authoritative for the job ID. Older Worker builds may have
+    // generated a new ID even when the browser supplied one; move all staged files
+    // before polling/building so every request targets the same D1 row.
     serverConfirmed = true;
+    const canonicalId = String(r.j?.id || jid).toLowerCase();
+    if (!/^[a-f0-9]{32}$/.test(canonicalId)) {
+      preserveStaged = true;
+      if (!jobs.some((x) => x.id === jid)) jobs.unshift(localJob);
+      saveJobs();
+      throw new Error('سرور شناسه معتبر برای کار برنگرداند؛ فایل‌های اصلی حفظ شدند. گزارش کار را در پنل بررسی کن');
+    }
+    if (canonicalId !== jid) {
+      const previousId = jid;
+      try {
+        await rekeyLocalJob(previousId, canonicalId, localJob);
+      } catch (moveError) {
+        // Do not discard the staged source files if IndexedDB re-keying fails.
+        preserveStaged = true;
+        localJob.storage_id = previousId;
+        localJob.id = canonicalId;
+        localJob.error = 'شناسه کار با سرور هماهنگ شد، اما انتقال فایل‌های محلی کامل نشد؛ صفحه را باز نگه دار و ZIP را پس از ساخت دانلود کن.';
+        try {
+          const oldMeta = await idb.get('meta:' + previousId);
+          if (oldMeta) {
+            oldMeta.job = { ...(oldMeta.job || {}), ...localJob };
+            oldMeta.server_id = canonicalId;
+            await idb.set('meta:' + previousId, oldMeta);
+          }
+        } catch {}
+        if (!jobs.some((x) => x.id === canonicalId)) jobs.unshift(localJob);
+        saveJobs();
+        throw new Error(localJob.error);
+      }
+      jid = canonicalId;
+      stagedId = canonicalId;
+    }
+    localJob.id = jid;
     const createdAt = Number(r.j.created_at) || localCreatedAt;
     localJob.created_at = createdAt;
     if (!jobs.some((x) => x.id === jid)) jobs.unshift(localJob);
@@ -562,9 +647,28 @@ async function poll() {
   for (const j of jobs) {
     if (['plan_ready', 'failed'].includes(j.status)) continue;
     try {
-      const r = await api('/api/jobs/' + j.id);
+      const r = await apiWithNotFoundRetry('/api/jobs/' + j.id, undefined, 3);
       if (r.status === 401) return;
-      if (r.status === 404) { j.status = 'failed'; j.error = 'کار در سرور پیدا نشد (منقضی شده؟)'; continue; }
+      if (r.status === 404) {
+        const rawCreated = Number(j.created_at || 0);
+        const createdSec = rawCreated > 1e12 ? rawCreated / 1000 : rawCreated;
+        const age = createdSec > 0 ? nowSec() - createdSec : Infinity;
+        if (age >= 0 && age < 300) {
+          // A newly accepted job can briefly be invisible while a deployment/replica
+          // catches up. Keep it pending; don't turn a transient 404 into a false failure.
+          pending = true;
+          j.error = 'در حال همگام‌سازی کار با سرور…';
+          continue;
+        }
+        j.status = 'failed';
+        j.error = r.j?.error || 'این کار در سرور ثبت نشده یا مهلت نگهداری آن تمام شده است';
+        continue;
+      }
+      if (r.status === 410) {
+        j.status = 'failed';
+        j.error = r.j?.error || 'مهلت نگهداری این کار تمام شده است';
+        continue;
+      }
       const s = r.j;
       if (s.status === 'plan_ready' && j.status !== 'plan_ready') becameReady = true;
       if (s.status === 'failed' && j.status !== 'failed') quotaChanged = true;
@@ -584,21 +688,22 @@ async function buildJob(j) {
   ui.set(j.id, { building: true, tried: true, text: 'در حال ساخت فایل نهایی…' });
   await render();
   try {
-    let existing = await getLocalResult(j.id);
+    const storageId = j.storage_id || j.id;
+    let existing = await getLocalResult(storageId);
     if (existing?.zip && !existing.completed) {
       await completeJob(j, existing);
       return;
     }
     if (existing?.completed) { j.built = true; return; }
     if (!j.plan) {
-      const s = await api('/api/jobs/' + j.id);
+      const s = await apiWithNotFoundRetry('/api/jobs/' + j.id, undefined, 3);
       if (!s.ok) throw new Error(s.j?.error || 'دریافت طرح تحلیل ناموفق بود');
       j.plan = s.j.plan;
     }
-    const buf = await idb.get(j.id + ':pack');
+    const buf = await idb.get(storageId + ':pack');
     if (!buf) throw new Error('فایل اصلی پک در این مرورگر پیدا نشد؛ با همان مرورگر و دستگاه برگرد');
     const entries = await readPack(buf);
-    const logoFile = await idb.get(j.id + ':logo'), fontFile = await idb.get(j.id + ':font');
+    const logoFile = await idb.get(storageId + ':logo'), fontFile = await idb.get(storageId + ':font');
     const { blob, report, files, fixedTiles } = await build({
       entries, plan: j.plan, settings: j.settings, logoFile, fontFile,
       onProgress: (t) => { ui.set(j.id, { building: true, tried: true, text: t }); }
