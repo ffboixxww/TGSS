@@ -1,88 +1,169 @@
 <!doctype html>
-<html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>پک‌زن ایموجی</title><meta name="robots" content="noindex,nofollow"><meta name="theme-color" content="#6366f1"><link rel="stylesheet" href="style.css"></head>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>پک‌زن ایموجی</title>
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="theme-color" content="#f5f8ff">
+  <link rel="stylesheet" href="style.css">
+</head>
 <body>
-<div id="boot" class="boot"><div class="spinner"></div></div>
+<div id="boot" class="boot"><div class="spinner"></div><span>در حال آماده‌سازی فضای کار…</span></div>
 
 <!-- ورود -->
-<main id="loginView" class="login" hidden>
-  <button class="sec sm themebtn" data-theme-toggle title="تغییر تم">☾</button>
-  <form class="box" id="loginForm" autocomplete="on">
-    <div class="mark"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4z"/></svg></div>
-    <div class="login-art" aria-hidden="true"><span>😍</span><span>😎</span><i>✦</i></div>
+<main id="loginView" class="login login-screen" hidden>
+  <button class="sec sm themebtn" data-theme-toggle title="تغییر تم" aria-label="تغییر تم">☾</button>
+  <form class="box login-box" id="loginForm" autocomplete="on">
+    <div class="login-brand">
+      <div class="mark"><span>☺</span></div>
+      <span class="login-spark">✦</span>
+    </div>
+    <div class="eyebrow">EMOJI REBRANDER</div>
     <h1>ورود به پک‌زن ایموجی</h1>
-    <p class="sub">فضای اختصاصی ساخت و شخصی‌سازی پک‌های ایموجی</p>
-    <div class="login-features" aria-label="ویژگی‌ها"><span>✦ خروجی ZIP</span><span>◈ پردازش سریع</span><span>✓ ساده و امن</span></div>
-    <label for="lu">نام کاربری</label><input id="lu" type="text" dir="ltr" autocomplete="username" autocapitalize="none" spellcheck="false">
-    <label for="lp">رمز عبور</label><div class="pw"><input id="lp" type="password" dir="ltr" autocomplete="current-password"><button type="button" class="sec sm" id="lpToggle">نمایش</button></div>
+    <p class="sub">پک‌های ایموجی خودت را با چند قدم ساده، اختصاصی و حرفه‌ای کن.</p>
+    <div class="login-benefits"><span>✦ ساخت پک اختصاصی</span><span>▣ خروجی ZIP</span><span>✓ فضای امن</span></div>
+    <label for="lu">نام کاربری</label>
+    <input id="lu" type="text" dir="ltr" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="نام کاربری">
+    <label for="lp">رمز عبور</label>
+    <div class="pw"><input id="lp" type="password" dir="ltr" autocomplete="current-password" placeholder="رمز عبور"><button type="button" class="sec sm" id="lpToggle">نمایش</button></div>
     <div id="lerr" class="err" style="margin-top:8px"></div>
-    <button class="main" id="lbtn" type="submit">ورود</button>
+    <button class="main login-submit" id="lbtn" type="submit"><span>ورود به حساب</span><span aria-hidden="true">←</span></button>
     <div class="buy" id="buy" hidden>
-      <div>اشتراک نداری؟ برای خرید به تلگرام پیام بده</div>
-      <a class="tg" id="tgLink" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M9.8 15.2l-.4 4.1c.6 0 .8-.3 1.2-.6l2.8-2.6 5.8 4.2c1.1.6 1.8.3 2.1-1l3.8-17.7c.4-1.6-.6-2.2-1.6-1.8L1.7 9.6C.2 10.2.2 11.1 1.4 11.5l5.7 1.8L20.3 5c.6-.4 1.2-.2.7.2z"/></svg><span id="tgId" dir="ltr"></span></a>
+      <div>برای خرید اشتراک به تلگرام پیام بده</div>
+      <a class="tg" id="tgLink" target="_blank" rel="noopener noreferrer"><span class="tg-plane">➤</span><span id="tgId" dir="ltr"></span></a>
     </div>
   </form>
+  <div class="login-foot">ساخت و شخصی‌سازی پک ایموجی · سریع، ساده، اختصاصی</div>
 </main>
 
 <!-- پنل کاربر -->
 <div id="appView" hidden>
-  <header class="topbar"><div class="in">
-    <div class="brand"><div class="mark"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4z"/></svg></div><span>پک‌زن ایموجی</span></div>
-    <div class="sp"></div>
-    <div class="chip-user"><span class="av" id="avatar">?</span><span id="uname" dir="ltr"></span></div>
-    <button class="sec sm" data-theme-toggle title="تغییر تم">☾</button>
-    <button class="sec sm" id="logout">خروج</button>
-  </div></header>
-
-  <div class="wrap">
-    <section class="card hero" id="homeSection">
-      <div class="hi"><div><h1 id="hello">سلام 👋</h1><p class="sub">این پنل مخصوص خودته؛ پک‌ها و کارهایت فقط برای تو نمایش داده می‌شود.</p></div><span class="sp"></span><span id="stBadge" class="badge b-active">فعال</span></div>
-      <div class="hero-art" aria-hidden="true">
-        <span class="hero-emoji heart">😍</span><span class="hero-emoji cool">😎</span><span class="hero-sticker">✦</span>
+  <header class="topbar">
+    <div class="in">
+      <div class="brand">
+        <div class="mark"><span>☺</span></div>
+        <div class="brand-copy"><b>پک‌زن ایموجی</b><small>Emoji Rebrander</small></div>
       </div>
-      <div class="stats">
-        <div class="stat"><div class="k">زمان باقی‌مانده</div><div class="v" id="stTime">—</div><div class="bar" id="stTimeBar"><i style="width:0"></i></div></div>
-        <div class="stat"><div class="k">پک‌های مصرف‌شده</div><div class="v" id="stPacks">—</div><div class="bar" id="stPackBar"><i style="width:0"></i></div></div>
-        <div class="stat"><div class="k">باقی‌مانده برای ساخت</div><div class="v" id="stLeft">—</div><div class="mut" id="stProg"></div></div>
-      </div>
-    </section>
-
-    <div class="feature-strip" aria-label="ویژگی‌های پک‌زن">
-      <div><span class="feature-icon">▱</span><b>خروجی ZIP</b></div>
-      <div><span class="feature-icon">HD</span><b>کیفیت بالا</b></div>
-      <div><span class="feature-icon">ϟ</span><b>سریع و آسان</b></div>
+      <div class="sp"></div>
+      <div class="chip-user"><span class="av" id="avatar">؟</span><span class="user-copy"><b id="uname" dir="ltr"></b><small><i></i> کاربر فعال</small></span><span class="user-chevron">⌄</span></div>
+      <button class="sec sm theme-toggle" data-theme-toggle title="تغییر تم" aria-label="تغییر تم">☾</button>
+      <button class="sec sm logout-btn" id="logout"><span>خروج از حساب</span><span aria-hidden="true">↪</span></button>
     </div>
+  </header>
 
-    <div id="banner" class="banner" hidden><div id="bannerTxt" style="flex:1"></div><a class="tg" id="bTg" target="_blank" rel="noopener noreferrer" hidden><svg viewBox="0 0 24 24" fill="currentColor"><path d="M9.8 15.2l-.4 4.1c.6 0 .8-.3 1.2-.6l2.8-2.6 5.8 4.2c1.1.6 1.8.3 2.1-1l3.8-17.7c.4-1.6-.6-2.2-1.6-1.8L1.7 9.6C.2 10.2.2 11.1 1.4 11.5l5.7 1.8L20.3 5c.6-.4 1.2-.2.7.2z"/></svg><span id="bTgId" dir="ltr"></span></a></div>
+  <main class="wrap workspace">
+    <div class="workspace-grid">
+      <!-- ستون اصلی: ابزار ساخت -->
+      <section class="card builder-panel" id="newCard">
+        <div class="builder-heading">
+          <div class="heading-copy">
+            <span class="eyebrow">ابزار حرفه‌ای بازطراحی پک</span>
+            <h1>تحلیل و ساخت پک <span class="heading-stack">▱</span></h1>
+            <p class="sub">فایل ZIP ایموجی‌های خود را آپلود کنید، برند و اطلاعات دلخواه را وارد کنید تا پک اختصاصی شما آماده انتشار شود.</p>
+          </div>
+          <div class="hero-visual" aria-hidden="true">
+            <span class="hero-emoji e-love">😍</span><span class="hero-emoji e-cool">😎</span>
+            <span class="hero-zip">ZIP</span><span class="hero-spark s1">✦</span><span class="hero-spark s2">✧</span>
+          </div>
+        </div>
 
-    <section class="card builder-card" id="newCard"><h2><span class="n">۱</span>پک و برند جدید</h2>
-      <label>فایل zip پک (شامل فایل‌های tgs)</label><input id="pack" type="file" accept=".zip">
-      <div class="row"><div><label>اسم جدید (برای جای اسم قبلی)</label><input id="brand" type="text" placeholder="AMIN YTI" dir="ltr"></div>
-      <div><label>متن لوگو (مثلاً حروف اول)، اگر عکس لوگو نداری</label><input id="logoText" type="text" placeholder="AY" dir="ltr"></div></div>
-      <div class="row"><div><label>عکس لوگو (PNG/JPG/SVG؛ تک‌رنگ می‌شود)</label><input id="logoFile" type="file" accept="image/*"></div>
-      <div><label>متن به‌جای «فروخته شد / Sold» (اختیاری)</label><input id="soldText" type="text" placeholder="اکانت وی‌آی‌پی رفت خونه بخت"></div></div>
-      <details><summary>تنظیمات بیشتر</summary>
-      <div class="row3"><div><label>فونت اسم</label><select id="font"><option value="auto">خودکار</option><option value="russo">Russo One (لاتین)</option><option value="vazir_black">وزیرمتن Black</option><option value="vazir_bold">وزیرمتن Bold</option><option value="custom">فونت خودم (فایل پایین)</option></select></div>
-      <div><label>فایل فونت (ttf/otf/woff2)</label><input id="fontFile" type="file" accept=".ttf,.otf,.woff,.woff2"></div>
-      <div><label>حذف فایل‌ها (شماره‌ها با کاما)</label><input id="remove" type="text" placeholder="087, 089" dir="ltr"></div></div>
-      <div class="row3"><div><label>اندازه اسم ٪</label><input id="brandScale" type="number" value="100" min="30" max="200"></div><div><label>اندازه لوگو ٪</label><input id="logoScale" type="number" value="100" min="30" max="250"></div><div><label>اندازه متن فروخته‌شد ٪</label><input id="soldScale" type="number" value="100" min="30" max="200"></div></div>
-      <div class="chk"><input id="italic" type="checkbox" checked><span>اسم لاتین کج (ایتالیک)</span></div>
-      <div class="chk"><input id="logoInvert" type="checkbox"><span>لوگو روشن روی زمینه تیره است (معکوس)</span></div>
-      <div class="chk"><input id="dedupe" type="checkbox"><span>فایل‌های تکراری را حذف کن</span></div>
-      <label>توضیح برای هوش مصنوعی (اختیاری)</label><textarea id="notes" placeholder="مثلاً: لوگوهای روی سکه‌ها را عوض کن، متن فروخته شد را دست نزن"></textarea>
-      </details>
-      <div class="acts"><button id="go">تحلیل و شروع ✨</button><span id="msg" class="mut"></span></div>
-    </section>
+        <div class="feature-strip" aria-label="ویژگی‌ها">
+          <div class="feature"><span class="feature-icon">▱</span><b>خروجی ZIP</b><small>آماده انتشار</small></div>
+          <div class="feature"><span class="feature-icon">HD</span><b>کیفیت بالا</b><small>حفظ جزئیات</small></div>
+          <div class="feature"><span class="feature-icon">ϟ</span><b>سریع و آسان</b><small>فرایند هوشمند</small></div>
+        </div>
 
-    <section class="card jobs-card" id="jobsSection"><h2><span class="n">۲</span>کارهای من</h2><div id="jobs" class="empty">هنوز کاری نداری.</div></section>
-    <p class="mut" style="text-align:center;margin-top:16px">پردازش سنگین داخل مرورگر خودت انجام می‌شود؛ فقط خلاصه‌ی ساختار و چند عکس کوچک برای تحلیل به سرور می‌رود. پک اصلی فقط در همین مرورگر می‌ماند، پس برای گرفتن خروجی با همین مرورگر برگرد.</p>
-  </div>
+        <div class="upload-box" id="uploadBox">
+          <div class="upload-cloud" aria-hidden="true">
+            <svg viewBox="0 0 48 48" fill="none"><path d="M13 34H11a8 8 0 0 1-.7-16A14 14 0 0 1 37 21a7 7 0 0 1 0 14h-2M24 39V23m0 0-7 7m7-7 7 7" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </div>
+          <strong>فایل ZIP پک ایموجی را اینجا رها کنید</strong>
+          <p>یا از دکمه زیر فایل خود را انتخاب کنید</p>
+          <label class="choose-file" for="pack"><span>▣</span> انتخاب فایل ZIP</label>
+          <input id="pack" class="file-native" type="file" accept=".zip">
+          <span class="upload-meta" id="packName">فقط فایل ZIP · حداکثر ۲۰ مگابایت</span>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="brand"><span class="field-icon">▣</span> نام برند <em>*</em></label>
+            <input id="brand" type="text" placeholder="مثلاً: کافه بُن" dir="auto">
+          </div>
+          <div class="field">
+            <label for="logoText"><span class="field-icon">A</span> متن لوگو (نمایش در پک)</label>
+            <input id="logoText" type="text" placeholder="مثلاً: Cafe Bon" dir="auto">
+          </div>
+          <div class="field">
+            <label for="soldText"><span class="field-icon">◇</span> متن جایگزین فروخته‌شد (اختیاری)</label>
+            <input id="soldText" type="text" placeholder="مثلاً: @CafeBon_Stickers">
+          </div>
+          <div class="field">
+            <label for="logoFile"><span class="field-icon">▧</span> تصویر لوگو (اختیاری)</label>
+            <input id="logoFile" type="file" accept="image/*">
+          </div>
+          <div class="field field-wide">
+            <label for="notes"><span class="field-icon">▤</span> توضیحات و نکات (اختیاری)</label>
+            <textarea id="notes" placeholder="مثلاً: از رنگ برند استفاده کن، جزئیات اصلی ایموجی‌ها حفظ شود…"></textarea>
+          </div>
+        </div>
+
+        <div class="options-row">
+          <label class="option-card" for="dedupe"><span class="option-symbol">✧</span><span><b>حذف فایل‌های تکراری</b><small>پاک‌سازی موارد تکراری</small></span><span class="switch"><input id="dedupe" type="checkbox"><i></i></span></label>
+          <label class="option-card" for="logoInvert"><span class="option-symbol">◈</span><span><b>معکوس‌کردن رنگ لوگو</b><small>برای لوگوی روشن</small></span><span class="switch"><input id="logoInvert" type="checkbox"><i></i></span></label>
+          <label class="option-card" for="italic"><span class="option-symbol">𝑨</span><span><b>ایتالیک‌کردن اسم لاتین</b><small>نمایش مایل نوشته</small></span><span class="switch"><input id="italic" type="checkbox" checked><i></i></span></label>
+        </div>
+
+        <details id="moreOptions" class="advanced-options">
+          <summary>تنظیمات پیشرفته</summary>
+          <div class="form-grid advanced-grid">
+            <div class="field"><label for="font">فونت اسم</label><select id="font"><option value="auto">خودکار</option><option value="russo">Russo One (لاتین)</option><option value="vazir_black">وزیرمتن Black</option><option value="vazir_bold">وزیرمتن Bold</option><option value="custom">فونت خودم (فایل پایین)</option></select></div>
+            <div class="field"><label for="fontFile">فایل فونت (ttf/otf/woff2)</label><input id="fontFile" type="file" accept=".ttf,.otf,.woff,.woff2"></div>
+            <div class="field"><label for="remove">حذف فایل‌ها (شماره‌ها با کاما)</label><input id="remove" type="text" placeholder="087, 089" dir="ltr"></div>
+            <div class="field"><label for="brandScale">اندازه اسم ٪</label><input id="brandScale" type="number" value="100" min="30" max="200"></div>
+            <div class="field"><label for="logoScale">اندازه لوگو ٪</label><input id="logoScale" type="number" value="100" min="30" max="250"></div>
+            <div class="field"><label for="soldScale">اندازه متن فروخته‌شد ٪</label><input id="soldScale" type="number" value="100" min="30" max="200"></div>
+          </div>
+        </details>
+
+        <div class="builder-actions">
+          <button id="go" class="build-button"><span>تحلیل و شروع</span><span class="build-arrow">▷</span></button>
+          <span id="msg" class="mut" role="status" aria-live="polite"></span>
+        </div>
+        <p class="privacy-note"><span>♧</span> فایل اصلی پک در مرورگر خودت نگهداری می‌شود و برای ساخت خروجی باید با همین دستگاه برگردی.</p>
+      </section>
+
+      <!-- ستون کناری: اشتراک و تاریخچه -->
+      <aside class="sidebar">
+        <section class="card subscription-card" id="profileSection">
+          <div class="side-heading"><h2><span>♕</span> وضعیت اشتراک</h2><span id="stBadge" class="badge b-active">فعال</span></div>
+          <div class="plan-row"><span>میزان استفاده شما</span><strong id="stPacks">—</strong></div>
+          <div class="bar usage-bar" id="stPackBar"><i style="width:0"></i></div>
+          <div class="side-divider"></div>
+          <div class="remaining-row"><span class="remaining-icon">◷</span><span>اعتبار اشتراک</span><strong id="stTime">—</strong></div>
+          <div class="remaining-foot"><span>باقی‌مانده برای ساخت</span><b id="stLeft">—</b><small id="stProg"></small></div>
+          <div class="bar time-bar" id="stTimeBar"><i style="width:0"></i></div>
+        </section>
+
+        <div id="banner" class="banner" hidden><div id="bannerTxt" style="flex:1"></div><a class="tg" id="bTg" target="_blank" rel="noopener noreferrer" hidden><span class="tg-plane">➤</span><span id="bTgId" dir="ltr"></span></a></div>
+
+        <section class="card jobs-panel" id="jobsSection">
+          <div class="jobs-heading"><div><h2><span>▱</span> کارهای من</h2><p class="sub">آخرین تحلیل‌ها و پک‌های ساخته‌شده</p></div><span class="jobs-count" id="jobsCount">۰</span></div>
+          <div id="jobs" class="empty">هنوز کاری نداری. اولین پکت را بساز ✨</div><p class="retention-note">سوابق و فایل‌های هر پک تا ۲۴ ساعت نگهداری می‌شوند و سپس به‌صورت خودکار پاک خواهند شد.</p>
+        </section>
+      </aside>
+    </div>
+    <footer class="app-footer">پک‌زن ایموجی · ابزار اختصاصی‌سازی پک‌های ایموجی</footer>
+  </main>
+
   <nav class="mobile-nav" aria-label="میانبرهای صفحه">
-    <button type="button" class="nav-item active" data-scroll="homeSection"><span class="nav-ico">⌂</span><span>خانه</span></button>
-    <button type="button" class="nav-item" data-scroll="newCard"><span class="nav-ico">✦</span><span>ساخت پک</span></button>
-    <button type="button" class="nav-item" data-scroll="jobsSection"><span class="nav-ico">▤</span><span>کارهای من</span></button>
-    <button type="button" class="nav-item nav-theme" data-theme-toggle title="تغییر تم"><span class="nav-ico">☾</span><span>تم</span></button>
+    <button type="button" class="nav-item" data-scroll="profileSection"><span class="nav-ico">♙</span><span>پروفایل</span></button>
+    <button type="button" class="nav-item" data-scroll="jobsSection"><span class="nav-ico">▱</span><span>کارهای من</span></button>
+    <button type="button" class="nav-item active" data-scroll="newCard"><span class="nav-ico">⌂</span><span>خانه</span></button>
+    <button type="button" class="nav-item" data-scroll="moreOptions"><span class="nav-ico">▤</span><span>تنظیمات</span></button>
+    <button type="button" class="nav-item" data-support><span class="nav-ico">◉</span><span>پشتیبانی</span></button>
   </nav>
 </div>
 <div id="toast"></div>
-<script type="module" src="entry.js"></script></body></html>
+<script type="module" src="entry.js"></script>
+</body></html>

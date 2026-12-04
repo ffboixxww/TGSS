@@ -7,14 +7,10 @@ function applyTheme(t) {
   document.documentElement.dataset.theme = t;
   try { localStorage.setItem('theme', t); } catch {}
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.content = t === 'dark' ? '#100d22' : '#faf7ff';
+  if (meta) meta.content = t === 'dark' ? '#080f1d' : '#f3f6fd';
   document.querySelectorAll('[data-theme-toggle]').forEach((b) => {
-    const glyph = t === 'dark' ? '☀' : '☾';
-    const icon = b.querySelector('.nav-ico');
-    if (icon) icon.textContent = glyph;
-    else b.textContent = glyph;
+    b.textContent = t === 'dark' ? '☀' : '☾';
     b.setAttribute('aria-label', t === 'dark' ? 'فعال‌کردن تم روشن' : 'فعال‌کردن تم تاریک');
-    b.title = t === 'dark' ? 'تم روشن' : 'تم تاریک';
   });
 }
 (() => {
@@ -22,14 +18,6 @@ function applyTheme(t) {
   applyTheme(t || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
   document.addEventListener('click', (e) => { if (e.target.closest('[data-theme-toggle]')) applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); });
 })();
-document.addEventListener('click', (e) => {
-  const b = e.target.closest('[data-scroll]');
-  if (!b) return;
-  const target = document.getElementById(b.dataset.scroll);
-  if (!target) return;
-  target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  document.querySelectorAll('.mobile-nav .nav-item[data-scroll]').forEach((x) => x.classList.toggle('active', x === b));
-});
 function toast(t) {
   const d = document.createElement('div'); d.className = 'toast'; d.textContent = t; $('toast').appendChild(d);
   setTimeout(() => d.remove(), 3200);
@@ -72,6 +60,17 @@ async function launch(data) {
   $('boot').hidden = true; $('loginView').hidden = true; $('appView').hidden = false;
   app.start({ data, api, toast, setTelegram, showLogin });
 }
+
+// Mobile bottom navigation: every item scrolls to a real section.
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-scroll]');
+  if (!b) return;
+  const target = document.getElementById(b.dataset.scroll);
+  if (!target) return;
+  if (target instanceof HTMLDetailsElement) target.open = true;
+  target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  document.querySelectorAll('.mobile-nav .nav-item[data-scroll]').forEach((x) => x.classList.toggle('active', x === b));
+});
 
 // ---------- login / logout ----------
 $('lpToggle').onclick = () => { const p = $('lp'); const show = p.type === 'password'; p.type = show ? 'text' : 'password'; $('lpToggle').textContent = show ? 'پنهان' : 'نمایش'; };

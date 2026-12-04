@@ -7,14 +7,10 @@ function applyTheme(t) {
   document.documentElement.dataset.theme = t;
   try { localStorage.setItem('theme', t); } catch {}
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.content = t === 'dark' ? '#100d22' : '#faf7ff';
+  if (meta) meta.content = t === 'dark' ? '#080f1d' : '#f3f6fd';
   document.querySelectorAll('[data-theme-toggle]').forEach((b) => {
-    const glyph = t === 'dark' ? '☀' : '☾';
-    const icon = b.querySelector('.nav-ico');
-    if (icon) icon.textContent = glyph;
-    else b.textContent = glyph;
+    b.textContent = t === 'dark' ? '☀' : '☾';
     b.setAttribute('aria-label', t === 'dark' ? 'فعال‌کردن تم روشن' : 'فعال‌کردن تم تاریک');
-    b.title = t === 'dark' ? 'تم روشن' : 'تم تاریک';
   });
 }
 (() => { let t; try { t = localStorage.getItem('theme'); } catch {} applyTheme(t || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')); document.addEventListener('click', (e) => { if (e.target.closest('[data-theme-toggle]')) applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); }); })();

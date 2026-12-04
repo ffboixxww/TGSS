@@ -84,10 +84,11 @@ async function callAnthropic(k, { system, text, images }) {
   for (const u of images) { const p = dataUrlParts(u); if (p) content.push({ type: 'image', source: { type: 'base64', media_type: p.mime, data: p.data } }); }
   content.push({ type: 'text', text });
   const r = await fetch((k.base_url || 'https://api.anthropic.com') + '/v1/messages', {
-    method: 'POST', signal: k.signal,
+    method: 'POST', signal: k.signal, redirect: 'manual',
     headers: { 'x-api-key': k.key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
     body: JSON.stringify({ model: k.model, max_tokens: 4096, system, messages: [{ role: 'user', content }] }),
   });
+  if (r.status >= 300 && r.status < 400) throw httpErr(r.status, 'Provider redirected the request; set the final API base URL (redirects are not followed).');
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw httpErr(r.status, j?.error?.message || JSON.stringify(j).slice(0, 300));
   return (j.content || []).map((c) => c.text || '').join('');
@@ -97,10 +98,11 @@ async function callOpenAI(k, { system, text, images }) {
   for (const u of images) content.push({ type: 'image_url', image_url: { url: u } });
   const base = (k.base_url || 'https://api.openai.com/v1').replace(/\/$/, '');
   const r = await fetch(base + '/chat/completions', {
-    method: 'POST', signal: k.signal,
+    method: 'POST', signal: k.signal, redirect: 'manual',
     headers: { authorization: 'Bearer ' + k.key, 'content-type': 'application/json' },
     body: JSON.stringify({ model: k.model, messages: [{ role: 'system', content: system }, { role: 'user', content }], response_format: { type: 'json_object' } }),
   });
+  if (r.status >= 300 && r.status < 400) throw httpErr(r.status, 'Provider redirected the request; set the final API base URL (redirects are not followed).');
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw httpErr(r.status, j?.error?.message || JSON.stringify(j).slice(0, 300));
   return j.choices?.[0]?.message?.content || '';
@@ -110,10 +112,11 @@ async function callGemini(k, { system, text, images }) {
   for (const u of images) { const p = dataUrlParts(u); if (p) parts.push({ inline_data: { mime_type: p.mime, data: p.data } }); }
   const base = (k.base_url || 'https://generativelanguage.googleapis.com').replace(/\/$/, '');
   const r = await fetch(`${base}/v1beta/models/${encodeURIComponent(k.model)}:generateContent`, {
-    method: 'POST', signal: k.signal,
+    method: 'POST', signal: k.signal, redirect: 'manual',
     headers: { 'x-goog-api-key': k.key, 'content-type': 'application/json' },
     body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: 'user', parts }], generationConfig: { responseMimeType: 'application/json' } }),
   });
+  if (r.status >= 300 && r.status < 400) throw httpErr(r.status, 'Provider redirected the request; set the final API base URL (redirects are not followed).');
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw httpErr(r.status, j?.error?.message || JSON.stringify(j).slice(0, 300));
   return (j.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
@@ -187,6 +190,10 @@ async function runJob(env, id) {
   if (!claim.meta?.changes) return;
   const job = await env.DB.prepare('SELECT * FROM jobs WHERE id=?').bind(id).first();
   if (!job) return;
+  if (Number(job.created_at) <= now() - 86400) {
+    await env.DB.prepare('DELETE FROM jobs WHERE id=? AND created_at<=?').bind(id, now() - 86400).run();
+    return;
+  }
   const request = JSON.parse(job.request || '{}');
   const summary = JSON.parse(job.summary || '{}');
   const images = JSON.parse(job.images || '[]');
@@ -199,13 +206,11 @@ async function runJob(env, id) {
       const { text: out, label } = await callModel(env, { system: SYSTEM, text: text + (attempt ? '\n\nYour previous answer was invalid JSON/incomplete. Reply with the JSON object only.' : ''), images });
       const plan = validatePlan(extractJson(out), sigs);
       plan.model = label;
-      // The pack is counted HERE, on the server, in the same transaction that stores the plan: the plan is the
-      // valuable part, and a user can never get it without it being counted (nothing depends on the browser telling us).
+      // A job is only reserved at plan_ready. The successful ZIP is counted later by
+      // POST /api/jobs/:id/complete, after the browser has actually built and stored it.
       const t = now();
-      await env.DB.batch([
-        env.DB.prepare("UPDATE users SET packs_used=packs_used+1, last_used=? WHERE id=? AND (SELECT counted FROM jobs WHERE id=?)=0 AND (SELECT status FROM jobs WHERE id=?)='analyzing'").bind(t, job.user_id, id, id),
-        env.DB.prepare("UPDATE jobs SET status='plan_ready', plan=?, progress='plan ready', error=NULL, images=NULL, counted=1, updated_at=? WHERE id=? AND counted=0 AND status='analyzing'").bind(JSON.stringify(plan), t, id),
-      ]);
+      await env.DB.prepare("UPDATE jobs SET status='plan_ready', plan=?, progress='plan ready', error=NULL, images=NULL, updated_at=? WHERE id=? AND counted=0 AND status='analyzing'")
+        .bind(JSON.stringify(plan), t, id).run();
       return;
     } catch (e) {
       lastErr = e;
@@ -221,7 +226,7 @@ async function runJob(env, id) {
 
 // ---------- schema (self-migrating: no manual SQL needed) ----------
 const SCHEMA = [
-  `CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'queued', progress TEXT DEFAULT '', request TEXT, summary TEXT, images TEXT, plan TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, user_id TEXT, counted INTEGER NOT NULL DEFAULT 0)`,
+  `CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'queued', progress TEXT DEFAULT '', request TEXT, summary TEXT, images TEXT, plan TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, user_id TEXT, counted INTEGER NOT NULL DEFAULT 0, counted_token TEXT)`,
   `CREATE TABLE IF NOT EXISTS keys (id TEXT PRIMARY KEY, label TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, base_url TEXT DEFAULT '', key_enc TEXT NOT NULL, key_tail TEXT DEFAULT '', priority INTEGER NOT NULL DEFAULT 10, enabled INTEGER NOT NULL DEFAULT 1, cooldown_until INTEGER NOT NULL DEFAULT 0, fails_in_row INTEGER NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 0, fail INTEGER NOT NULL DEFAULT 0, last_error TEXT DEFAULT '', last_used INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS rl (k TEXT PRIMARY KEY, n INTEGER NOT NULL, reset_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)`,
@@ -236,6 +241,7 @@ function ensureSchema(env) {
     const alters = [];
     if (!cols.has('user_id')) alters.push(env.DB.prepare('ALTER TABLE jobs ADD COLUMN user_id TEXT'));
     if (!cols.has('counted')) alters.push(env.DB.prepare('ALTER TABLE jobs ADD COLUMN counted INTEGER NOT NULL DEFAULT 0'));
+    if (!cols.has('counted_token')) alters.push(env.DB.prepare('ALTER TABLE jobs ADD COLUMN counted_token TEXT'));
     if (alters.length) await env.DB.batch(alters);
     await env.DB.batch([env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_jobs_user ON jobs(user_id, counted, status)')]);
   })().catch((e) => { schemaP = null; throw e; }));
@@ -413,15 +419,38 @@ async function handle(req, env) {
       .bind(id, 'queued', 'queued', JSON.stringify(request), JSON.stringify(summary), JSON.stringify(images), t, t, u.id, u.id, u.id, u.id).run();
     if (!r.meta?.changes) return json({ error: STATUS_MSG.exhausted, code: 'exhausted' }, 403);
     await env.QUEUE.send({ id });
-    return json({ id });
+    return json({ id, created_at: t, expires_at: t + 86400 });
   }
+  // Count a pack only after the browser has built and stored the final ZIP.
+  // A random per-request token makes the two-statement D1 batch idempotent under retries/races.
+  const completeMatch = /^\/api\/jobs\/([a-f0-9]{32})\/complete$/.exec(path);
+  if (completeMatch && m === 'POST') {
+    const u = await getUser(req, env);
+    if (!u) return AUTH_ERR();
+    const id = completeMatch[1];
+    const job = await env.DB.prepare('SELECT id,status,counted,created_at FROM jobs WHERE id=? AND user_id=?').bind(id, u.id).first();
+    if (!job || Number(job.created_at) <= now() - 86400) return json({ error: 'کار پیدا نشد یا بیش از ۲۴ ساعت از ساخت آن گذشته است', code: 'not_found' }, 404);
+    if (job.counted) return json({ ok: true, already_counted: true });
+    if (job.status !== 'plan_ready') return json({ error: 'تحلیل پک هنوز آماده نیست', code: 'not_ready' }, 409);
+    const token = uid(), t = now();
+    await env.DB.batch([
+      env.DB.prepare("UPDATE jobs SET counted=1, counted_token=?, updated_at=? WHERE id=? AND user_id=? AND status='plan_ready' AND counted=0")
+        .bind(token, t, id, u.id),
+      env.DB.prepare("UPDATE users SET packs_used=packs_used+1, last_used=? WHERE id=? AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND user_id=? AND counted=1 AND counted_token=?)")
+        .bind(t, u.id, id, u.id, token),
+    ]);
+    const fresh = await env.DB.prepare('SELECT counted,counted_token FROM jobs WHERE id=? AND user_id=?').bind(id, u.id).first();
+    if (!fresh?.counted) return json({ error: 'ثبت تکمیل پک انجام نشد؛ دوباره تلاش کن', code: 'complete_failed' }, 409);
+    return json({ ok: true, already_counted: fresh.counted_token !== token });
+  }
+
   let mm = /^\/api\/jobs\/([a-f0-9]{32})(\/retry)?$/.exec(path);
   if (mm) {
     const u = await getUser(req, env);
     if (!u) return AUTH_ERR();
     const id = mm[1], sub = mm[2];
-    const j = await env.DB.prepare('SELECT id,status,progress,plan,error,attempts,created_at,updated_at FROM jobs WHERE id=? AND user_id=?').bind(id, u.id).first();
-    if (!j) return json({ error: 'not found' }, 404);
+    const j = await env.DB.prepare('SELECT id,status,progress,plan,error,attempts,created_at,updated_at,counted FROM jobs WHERE id=? AND user_id=?').bind(id, u.id).first();
+    if (!j || Number(j.created_at) <= now() - 86400) return json({ error: 'کار پیدا نشد یا بیش از ۲۴ ساعت از ساخت آن گذشته است', code: 'not_found' }, 404);
     if (!sub && m === 'GET') return json({ ...j, plan: j.plan ? JSON.parse(j.plan) : null });
     if (!sub && m === 'DELETE') {
       // a running analysis can't be deleted: otherwise "start, then delete before it finishes" would burn AI credit for free
@@ -626,13 +655,14 @@ export default {
     await ensureSchema(env);
     const t = now();
     // retry jobs that were waiting for keys (also stuck 'queued'/'analyzing' > 10 min), only for enabled users
-    const { results } = await env.DB.prepare("SELECT id FROM jobs WHERE (status='waiting_keys' OR (status IN ('queued','analyzing') AND updated_at<?)) AND created_at>? AND user_id IN (SELECT id FROM users WHERE enabled=1) LIMIT 20").bind(t - 600, t - 3 * 86400).all();
+    const { results } = await env.DB.prepare("SELECT id FROM jobs WHERE (status='waiting_keys' OR (status IN ('queued','analyzing') AND updated_at<?)) AND created_at>? AND user_id IN (SELECT id FROM users WHERE enabled=1) LIMIT 20").bind(t - 600, t - 86400).all();
     for (const r of results) {
       await env.DB.prepare("UPDATE jobs SET status='queued', updated_at=? WHERE id=?").bind(t, r.id).run();
       await env.QUEUE.send({ id: r.id });
     }
-    // cleanup: jobs older than 3 days, expired rate-limit rows
-    await env.DB.prepare('DELETE FROM jobs WHERE created_at<?').bind(t - 3 * 86400).run();
+    // Privacy/retention: remove each user's job metadata and AI plan after 24 hours.
+    // The browser separately removes the original ZIP and generated output from IndexedDB.
+    await env.DB.prepare('DELETE FROM jobs WHERE created_at<=?').bind(t - 86400).run();
     await env.DB.prepare('DELETE FROM rl WHERE reset_at<?').bind(t).run();
   },
 };
