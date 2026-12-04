@@ -275,18 +275,49 @@ function setupUpload() {
   const input = $('pack'), zone = $('uploadBox'), name = $('packName');
   if (!input || input.dataset.ready) return;
   input.dataset.ready = '1';
-  const showFile = () => {
-    const f = input.files?.[0];
-    name.textContent = f ? `${f.name} · ${(f.size / 1024 / 1024).toFixed(2)} MB` : 'فقط فایل ZIP · حداکثر ۲۰ مگابایت';
+
+  const resetFile = (message) => {
+    input.value = '';
+    name.textContent = 'فقط فایل ZIP · حداکثر ۲۰ مگابایت';
+    if (message) toast(message);
   };
-  input.addEventListener('change', showFile);
+  const acceptFile = (file) => {
+    if (!file) { resetFile(); return false; }
+    if (!/\.zip$/i.test(file.name)) {
+      resetFile('فقط فایل ZIP قابل قبول است');
+      return false;
+    }
+    if (file.size > 20_000_000) {
+      resetFile('حجم فایل ZIP نباید بیشتر از ۲۰ مگابایت باشد');
+      return false;
+    }
+    name.textContent = `${file.name} · ${(file.size / 1024 / 1024).toFixed(2)} MB`;
+    toast('فایل ZIP با موفقیت آپلود شد ✓');
+    return true;
+  };
+
+  input.addEventListener('change', () => {
+    const file = input.files?.[0];
+    if (!file) { resetFile(); return; }
+    if (!acceptFile(file)) return;
+  });
+
   if (zone) {
     for (const ev of ['dragenter', 'dragover']) zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.add('dragover'); });
     for (const ev of ['dragleave', 'drop']) zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.remove('dragover'); });
     zone.addEventListener('drop', (e) => {
-      const f = [...(e.dataTransfer?.files || [])].find((x) => /\.zip$/i.test(x.name));
-      if (!f) { toast('فقط فایل ZIP قابل قبول است'); return; }
-      const dt = new DataTransfer(); dt.items.add(f); input.files = dt.files; showFile();
+      const file = [...(e.dataTransfer?.files || [])][0];
+      if (!file) return;
+      if (!/\.zip$/i.test(file.name)) { resetFile('فقط فایل ZIP قابل قبول است'); return; }
+      if (file.size > 20_000_000) { resetFile('حجم فایل ZIP نباید بیشتر از ۲۰ مگابایت باشد'); return; }
+      try {
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        input.files = dt.files;
+        acceptFile(file);
+      } catch {
+        resetFile('انتقال فایل انجام نشد؛ از دکمه انتخاب فایل استفاده کن');
+      }
     });
   }
 }
