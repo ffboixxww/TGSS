@@ -464,3 +464,9 @@ svg{flex:none}
 @media(prefers-reduced-motion:reduce){
   .hs-doc,.hs-doc2,.hs-zip,.job-spin,.job[data-st=analyzing],.job[data-st=building],.job[data-st=queued]{animation:none!important}
 }
+
+/* Admin-controlled client-heavy processing notice; intentionally uses the site's theme tokens. */
+.local-processing-notice{position:relative;z-index:1;display:flex;align-items:center;gap:10px;margin:0 0 13px;padding:11px 14px;border:1px solid color-mix(in srgb,var(--ok) 36%,var(--br));border-radius:14px;background:color-mix(in srgb,var(--ok) 8%,var(--surface2));color:var(--tx);font-size:12px;font-weight:800;line-height:1.9;animation:card-in .28s ease both}
+.local-processing-notice[hidden]{display:none!important}
+.local-processing-icon{flex:0 0 30px;width:30px;height:30px;display:grid;place-items:center;border-radius:10px;background:color-mix(in srgb,var(--ok) 15%,var(--surface));color:var(--ok);font-size:17px}
+@media(max-width:600px){.local-processing-notice{font-size:10px;padding:9px 10px;gap:8px;line-height:1.8}}

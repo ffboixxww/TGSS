@@ -183,6 +183,8 @@ async function loadSettings() {
   const r = await api('settings'); if (!r.ok) return;
   $('maxday').value = r.max_jobs_per_day; $('s_tgid').value = r.telegram_id || ''; $('s_tglink').value = r.telegram_link || '';
   $('s_training').value = r.training_url || '';
+  $('s_localProcessingMode').checked = r.local_processing_mode === true;
+  $('localModeMsg').textContent = r.local_processing_mode ? 'حالت پردازش محلی فعال است ✓' : 'حالت فعلی پروژه فعال است.';
 }
 $('saveTg').onclick = async () => {
   const r = await api('settings', 'POST', { telegram_id: $('s_tgid').value, telegram_link: $('s_tglink').value });
@@ -195,6 +197,20 @@ $('saveTraining').onclick = async () => {
   if (r.ok) loadSettings();
 };
 $('saveSet').onclick = async () => { const r = await api('settings', 'POST', { max_jobs_per_day: Number($('maxday').value) }); $('setmsg').textContent = r.ok ? 'ذخیره شد ✓' : (r.error || 'خطا'); };
+$('s_localProcessingMode').addEventListener('change', async (e) => {
+  const control = e.currentTarget, wanted = control.checked;
+  control.disabled = true;
+  $('localModeMsg').textContent = 'در حال ذخیره تنظیمات…';
+  const r = await api('settings', 'POST', { local_processing_mode: wanted });
+  if (!r.ok) {
+    control.checked = !wanted;
+    $('localModeMsg').textContent = r.error || 'ذخیره تنظیمات ناموفق بود؛ وضعیت قبلی حفظ شد.';
+  } else {
+    control.checked = r.local_processing_mode === true;
+    $('localModeMsg').textContent = control.checked ? 'حالت پردازش محلی فعال شد ✓' : 'حالت فعلی پروژه فعال شد ✓';
+  }
+  control.disabled = false;
+});
 $('logout').onclick = async () => { await api('logout', 'POST'); location.reload(); };
 
 // ---------- login ----------

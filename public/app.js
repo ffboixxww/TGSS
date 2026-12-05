@@ -71,11 +71,15 @@ async function apiWithNotFoundRetry(path, opts, attempts = 3) {
 }
 
 // ---------- state ----------
-let me = null, offset = 0;           // offset = server time - local time (ms)
+let me = null, offset = 0, localProcessingMode = false; // offset = server time - local time (ms)
+function updateLocalProcessingNotice() {
+  const notice = $('localProcessingNotice');
+  if (notice) notice.hidden = !localProcessingMode;
+}
 let jobs = [], jobsKey = 'jobs';
 const ui = new Map();                // id -> {text, building, tried}
 const previewUrls = new Map();
-let building = false, tickTimer = null, pollTimer = null, retentionTimer = null;
+let building = false, tickTimer = null, pollTimer = null, retentionTimer = null, modeTimer = null;
 const loadJobs = () => { try { const v = JSON.parse(localStorage.getItem(jobsKey) || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } };
 const saveJobs = () => { try { localStorage.setItem(jobsKey, JSON.stringify(jobs)); } catch {} };
 const nowSec = () => (Date.now() + offset) / 1000;
@@ -201,12 +205,14 @@ function fmtRemaining(sec) {
 // ---------- views ----------
 export function start(c) { ctx = c; enterApp(c.data).catch((e) => { console.error(e); toast('بارگذاری پنل کاربر ناموفق بود'); }); }
 export function stop() {
-  clearInterval(tickTimer); clearInterval(retentionTimer); clearTimeout(pollTimer);
+  clearInterval(tickTimer); clearInterval(retentionTimer); clearInterval(modeTimer); clearTimeout(pollTimer);
   for (const u of previewUrls.values()) URL.revokeObjectURL(u);
-  previewUrls.clear(); seenJobs.clear(); me = null;
+  previewUrls.clear(); seenJobs.clear(); me = null; localProcessingMode = false; updateLocalProcessingNotice();
 }
 async function enterApp(data) {
   me = data.user; offset = data.now * 1000 - Date.now();
+  localProcessingMode = data.local_processing_mode === true;
+  updateLocalProcessingNotice();
   jobsKey = 'jobs:' + me.username; jobs = loadJobs();
   for (const j of jobs) if (j.built === undefined) j.built = false;
   await restoreLocalJobsFromIdb();
@@ -215,6 +221,7 @@ async function enterApp(data) {
   setupUpload(); setupFilePickers();
   renderStatus(); await render(); poll();
   clearInterval(tickTimer); tickTimer = setInterval(renderStatus, 20000);
+  clearInterval(modeTimer); modeTimer = setInterval(() => refreshMe().catch((e) => console.warn('mode refresh failed', e)), 60000);
   clearInterval(retentionTimer);
   retentionTimer = setInterval(async () => {
     if (await pruneExpiredLocalJobs()) await render(); else refreshRetentionLabels();
@@ -271,7 +278,7 @@ function renderStatus() {
 }
 async function refreshMe() {
   const r = await api('/api/me');
-  if (r.ok) { me = r.j.user; offset = r.j.now * 1000 - Date.now(); renderStatus(); }
+  if (r.ok) { me = r.j.user; offset = r.j.now * 1000 - Date.now(); localProcessingMode = r.j.local_processing_mode === true; updateLocalProcessingNotice(); renderStatus(); }
 }
 
 // ---------- jobs list ----------
@@ -543,14 +550,30 @@ $('go').onclick = async () => {
   busyCreating = true; $('go').disabled = true;
   let stagedId = null, serverConfirmed = false, preserveStaged = false;
   try {
+    // Refresh the server-controlled feature flag immediately before a new job starts.
+    await refreshMe();
     msg('در حال خواندن پک…');
     const buf = await f.arrayBuffer();
     const entries = await readPack(buf);
     msg('در حال تحلیل ساختار…');
     const { cands, images: rawImages, frameImages } = await analyse(entries);
     if (!cands.length) throw new Error('در این پک متن یا لوگوی قابل‌تشخیص پیدا نشد');
-    const images = await shrinkAiImages(rawImages);
-    msg('ارسال برای هوش مصنوعی…');
+    // In client-heavy mode, keep the full ZIP/Lottie work local and send AI only
+    // the small candidate previews it must classify. Legacy mode keeps all frame previews.
+    let aiCandidates = cands, aiImages = rawImages, aiFrameImages = frameImages;
+    if (localProcessingMode) {
+      aiImages = [];
+      aiCandidates = cands.map((c) => {
+        const source = rawImages[c.img];
+        if (typeof source !== 'string') throw new Error('تصویر یکی از اجزای تحلیل پیدا نشد');
+        const index = aiImages.length;
+        aiImages.push(source);
+        return { ...c, img: index };
+      });
+      aiFrameImages = 0;
+    }
+    const images = await shrinkAiImages(aiImages);
+    msg('ارسال تحلیل سبک برای هوش مصنوعی…');
     let jid = crypto.randomUUID().replace(/-/g, '').toLowerCase();
     const requestedJid = jid;
     stagedId = jid;
@@ -562,7 +585,7 @@ $('go').onclick = async () => {
     if (fontFile) await idb.set(jid + ':font', fontFile);
     await idb.set('meta:' + jid, { owner: me.username, owner_id: me.id, created_at: localCreatedAt, job: localJob });
     const body = { id: requestedJid, request: { brand: settings.brand, logoText: settings.logoText, hasLogoImage: !!logoFile, soldText: settings.soldText, notes: settings.notes },
-      summary: { frameImages, candidates: cands.map((c) => ({ sig: c.sig, files: c.files, shapes: c.shapes, w: c.w, h: c.h, fill: c.fill, img: c.img })) }, images };
+      summary: { frameImages: aiFrameImages, candidates: aiCandidates.map((c) => ({ sig: c.sig, files: c.files, shapes: c.shapes, w: c.w, h: c.h, fill: c.fill, img: c.img })) }, images };
     let r;
     try { r = await api('/api/jobs', { method: 'POST', body: JSON.stringify(body) }); }
     catch { r = null; }

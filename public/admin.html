@@ -70,6 +70,15 @@
         <input id="s_training" type="url" dir="ltr" inputmode="url" placeholder="https://example.com/tutorial">
         <div class="acts"><button id="saveTraining">ذخیره لینک آموزش</button><span id="trainingMsg" class="mut"></span></div>
       </div>
+      <div class="card"><h2>حالت پردازش کاربران</h2>
+        <p class="sub" style="margin-bottom:10px">با فعال‌سازی، پردازش‌های سنگین روی دستگاه کاربر انجام می‌شود و AI فقط تشخیص سبک متن، لوگو و اجزای قابل‌جایگزینی را انجام می‌دهد. با خاموش‌بودن، رفتار فعلی پروژه حفظ می‌شود.</p>
+        <label class="option-card" for="s_localProcessingMode" style="max-width:620px">
+          <span class="option-symbol" aria-hidden="true">⚡</span>
+          <span><b>اجرای پردازش سنگین روی سیستم کاربر</b><small>AI فقط تحلیل و تشخیص سبک انجام دهد</small></span>
+          <span class="switch"><input id="s_localProcessingMode" type="checkbox"><i></i></span>
+        </label>
+        <div class="acts"><span id="localModeMsg" class="mut" role="status" aria-live="polite">تغییر وضعیت با زدن کلید به‌صورت خودکار ذخیره می‌شود.</span></div>
+      </div>
       <div class="card"><h2>محدودیت سایت</h2><label>حداکثر کار در روز (برای کل سایت)</label><input id="maxday" type="number" style="max-width:180px">
         <div class="acts"><button id="saveSet" class="sec">ذخیره</button><span id="setmsg" class="mut"></span></div></div>
     </section>

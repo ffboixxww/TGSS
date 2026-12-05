@@ -180,6 +180,20 @@ Answer with ONE JSON object only, no markdown:
 {"roles":[{"sig":"<id>","role":"brand_text|logo|sold_text|other_text|keep","oldText":"<text you read, or ''>","confidence":0.0-1.0}],"notes":"<one short sentence, in the user's language if possible>"}
 Include every candidate id exactly once.`;
 
+// In client-heavy mode the browser performs all ZIP/Lottie/vectorization/replacement work.
+// AI is deliberately limited to lightweight visual detection and candidate labeling.
+const SYSTEM_CLIENT_HEAVY = `You are a lightweight visual detector for Telegram animated emoji packs (Lottie / .tgs).
+The user's browser performs all heavy work: ZIP parsing, Lottie editing, vectorization, logo/text replacement and ZIP creation. Your ONLY task is to inspect the supplied small candidate previews and identify which candidates contain old brand text, status text, a clearly visible logo/emblem, other readable text, or decorative content.
+Do not design, redraw, transform, vectorize, write code, or propose editing steps. Do not infer unreadable words. Put only text that is actually legible in oldText; otherwise use an empty string. If uncertain, choose keep. Use logo only when the candidate is clearly a logo/monogram/emblem.
+Roles:
+- brand_text: readable old shop/brand name
+- sold_text: readable sold/available/status wording
+- logo: clearly recognizable old logo or monogram
+- other_text: other readable text
+- keep: decoration, background, border, non-text or uncertain content
+Return ONE JSON object only, no markdown, with every candidate id exactly once:
+{"roles":[{"sig":"<id>","role":"brand_text|logo|sold_text|other_text|keep","oldText":"<literal readable text or empty string>","confidence":0.0-1.0}],"notes":"<short factual note>"}`;
+
 function extractJson(s) {
   const a = s.indexOf('{'), b = s.lastIndexOf('}');
   if (a < 0 || b < a) throw new Error('model returned no JSON');
@@ -232,7 +246,8 @@ async function runJob(env, id) {
   let lastErr;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { text: out, label } = await callModel(env, { system: SYSTEM, text: text + (attempt ? '\n\nYour previous answer was invalid JSON/incomplete. Reply with the JSON object only.' : ''), images });
+      const systemPrompt = request.processing_mode === 'client_heavy' ? SYSTEM_CLIENT_HEAVY : SYSTEM;
+      const { text: out, label } = await callModel(env, { system: systemPrompt, text: text + (attempt ? '\n\nYour previous answer was invalid JSON/incomplete. Reply with the JSON object only.' : ''), images });
       const plan = validatePlan(extractJson(out), sigs);
       plan.model = label;
       // A job is only reserved at plan_ready. The successful ZIP is counted later by
@@ -531,7 +546,7 @@ async function handle(req, env) {
   if (path === '/api/me' && m === 'GET') {
     const u = await getUser(req, env);
     if (!u) return AUTH_ERR();
-    return json({ user: userView(u, now(), await inProgressOf(env, u.id)), now: now(), ...(await publicInfo(env)) });
+    return json({ user: userView(u, now(), await inProgressOf(env, u.id)), now: now(), local_processing_mode: (await getSetting(env, 'local_processing_mode', '0')) === '1', ...(await publicInfo(env)) });
   }
 
   // ---- jobs (login required) ----
@@ -563,7 +578,8 @@ async function handle(req, env) {
       cands.push({ sig, files: clampInt(c?.files, 0, 10000, 0), shapes: clampInt(c?.shapes, 0, 100000, 0), w: clampInt(c?.w, 0, 4096, 0), h: clampInt(c?.h, 0, 4096, 0), fill: str(c?.fill, 30), img });
     }
     const summary = { frameImages: clampInt(b.summary?.frameImages, 0, 12, 0), candidates: cands };
-    const request = { brand: str(b.request?.brand, 80), logoText: str(b.request?.logoText, 30), hasLogoImage: !!b.request?.hasLogoImage, soldText: str(b.request?.soldText, 80), notes: str(b.request?.notes, 400) };
+    const clientHeavyMode = (await getSetting(env, 'local_processing_mode', '0')) === '1';
+    const request = { brand: str(b.request?.brand, 80), logoText: str(b.request?.logoText, 30), hasLogoImage: !!b.request?.hasLogoImage, soldText: str(b.request?.soldText, 80), notes: str(b.request?.notes, 400), processing_mode: clientHeavyMode ? 'client_heavy' : 'legacy' };
     // A client-generated cryptographically random ID lets the browser persist the original files
     // before reserving quota; the server still validates ownership on every later operation.
     const requestedId = String(b.id ?? '').trim().toLowerCase();
@@ -702,7 +718,7 @@ async function handle(req, env) {
     // -- settings --
     if (path === '/api/admin/settings' && m === 'GET') {
       const pi = await publicInfo(env);
-      return json({ max_jobs_per_day: Number(await getSetting(env, 'max_jobs_per_day', '200')), telegram_id: await getSetting(env, 'telegram_id', ''), telegram_link: await getSetting(env, 'telegram_link', ''), training_url: pi.training_url, effective_link: pi.telegram_link });
+      return json({ max_jobs_per_day: Number(await getSetting(env, 'max_jobs_per_day', '200')), telegram_id: await getSetting(env, 'telegram_id', ''), telegram_link: await getSetting(env, 'telegram_link', ''), training_url: pi.training_url, effective_link: pi.telegram_link, local_processing_mode: (await getSetting(env, 'local_processing_mode', '0')) === '1' });
     }
     if (path === '/api/admin/settings' && m === 'POST') {
       const b = await readJson(req, 3000);
@@ -719,6 +735,10 @@ async function handle(req, env) {
         if (link && !isTelegramLink(link)) return json({ error: 'لینک باید یک آدرس معتبر تلگرام باشد؛ مانند https://t.me/username یا tg://resolve?domain=username' }, 400);
         stmts.push(put('telegram_link', link));
       }
+      if (b.local_processing_mode !== undefined) {
+        if (typeof b.local_processing_mode !== 'boolean') return json({ error: 'وضعیت پردازش محلی باید روشن یا خاموش باشد.' }, 400);
+        stmts.push(put('local_processing_mode', b.local_processing_mode ? '1' : '0'));
+      }
       if (b.training_url !== undefined) {
         const training = str(b.training_url, 500).trim();
         if (training) {
@@ -732,7 +752,7 @@ async function handle(req, env) {
         stmts.push(put('training_url', training));
       }
       if (stmts.length) await env.DB.batch(stmts);
-      return json({ ok: true, ...(await publicInfo(env)) });
+      return json({ ok: true, ...(await publicInfo(env)), local_processing_mode: (await getSetting(env, 'local_processing_mode', '0')) === '1' });
     }
 
     // -- users --
