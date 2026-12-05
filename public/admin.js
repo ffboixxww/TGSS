@@ -183,7 +183,15 @@ async function loadSettings() {
   const r = await api('settings'); if (!r.ok) return;
   $('maxday').value = r.max_jobs_per_day; $('s_tgid').value = r.telegram_id || ''; $('s_tglink').value = r.telegram_link || '';
   $('s_training').value = r.training_url || '';
-  $('packBotStatus').textContent = r.telegram_pack_bot_configured ? `ربات متصل: @${r.telegram_pack_bot_username || 'نامشخص'} ✓` : 'هنوز توکن ربات ثبت نشده است.';
+  const packBotMessages = {
+    connected: `ربات متصل: @${r.telegram_pack_bot_username || 'نامشخص'} ✓`,
+    not_configured: 'هنوز توکن ربات ثبت نشده است.',
+    enc_key_missing: 'Secret با نام ENC_KEY در تنظیمات Worker ثبت نشده است.',
+    enc_key_mismatch: 'توکن ذخیره‌شده با ENC_KEY فعلی رمزگشایی نمی‌شود؛ ENC_KEY صحیح را تنظیم کن یا توکن ربات را دوباره ذخیره کن.',
+    token_invalid: 'توکن ذخیره‌شده معتبر نیست یا دیگر متعلق به یک ربات فعال نیست؛ توکن را دوباره ثبت کن.',
+    telegram_unreachable_or_token_invalid: 'اعتبارسنجی زنده تلگرام ناموفق بود؛ اتصال تلگرام و اعتبار توکن را بررسی کن.'
+  };
+  $('packBotStatus').textContent = packBotMessages[r.telegram_pack_bot_status] || 'وضعیت ربات مشخص نیست؛ صفحه را تازه‌سازی کن.';
   $('s_localProcessingMode').checked = r.local_processing_mode === true;
   $('localModeMsg').textContent = r.local_processing_mode ? 'حالت پردازش محلی فعال است ✓' : 'حالت فعلی پروژه فعال است.';
 }

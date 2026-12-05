@@ -21,3 +21,16 @@ test('rejects external hosts, malformed names, and overlong final names', () => 
   assert.equal(parseTelegramPackName('Bad__Name', 'MyPackBot').ok, false);
   assert.equal(parseTelegramPackName('A'.repeat(60), 'MyPackBot').ok, false);
 });
+
+test('accepts plain names and strips a leading addemoji path safely', () => {
+  assert.deepEqual(parseTelegramPackName('MyPack', 'MyPackBot'), { ok: true, name: 'MyPack_by_MyPackBot' });
+  assert.deepEqual(parseTelegramPackName('/addemoji/MyPack', 'MyPackBot'), { ok: true, name: 'MyPack_by_MyPackBot' });
+  assert.deepEqual(parseTelegramPackName('MyPack_by_MyPackBot', 'MyPackBot'), { ok: true, name: 'MyPack_by_MyPackBot' });
+});
+
+test('rejects invalid bot usernames and malformed Telegram deep links', () => {
+  assert.equal(parseTelegramPackName('MyPack', 'bad bot').ok, false);
+  assert.equal(parseTelegramPackName('tg://addemoji', 'MyPackBot').ok, false);
+  assert.equal(parseTelegramPackName('https://t.me/not-addemoji/MyPack', 'MyPackBot').ok, false);
+  assert.equal(parseTelegramPackName('https://t.me/addemoji/', 'MyPackBot').ok, false);
+});

@@ -437,24 +437,18 @@ async function publicInfo(env) {
     const u = new URL(rawTraining);
     if (u.protocol === 'https:' && u.hostname && !u.username && !u.password) training_url = u.href;
   } catch {}
-  // Self-heal older/partially-saved bot settings. The encrypted token is the
-  // source of truth; a missing username must not make a configured bot appear absent.
-  let packBot = String(await getSetting(env, 'telegram_pack_bot_username', '')).trim();
+  // Only expose a bot username when an encrypted token exists and the current
+  // ENC_KEY can decrypt it. Public requests never call Telegram or trigger repairs.
+  const packBot = String(await getSetting(env, 'telegram_pack_bot_username', '')).trim();
   const encryptedBotToken = String(await getSetting(env, 'telegram_pack_bot_token_enc', '')).trim();
-  if (encryptedBotToken && !/^[A-Za-z0-9_]{5,32}$/.test(packBot)) {
+  let tokenUsable = false;
+  if (encryptedBotToken) {
     try {
       const token = await decrypt(env, encryptedBotToken);
-      const info = await tgPackCall(env, token, 'getMe');
-      if (info?.is_bot && /^[A-Za-z0-9_]{5,32}$/.test(info.username || '')) {
-        packBot = info.username;
-        await env.DB.prepare("INSERT OR REPLACE INTO settings (k,v) VALUES ('telegram_pack_bot_username',?)").bind(packBot).run();
-      }
-    } catch (e) {
-      // Do not expose token/decryption details through the public endpoint.
-      console.warn('Telegram pack bot settings need admin attention:', String(e?.message || e));
-    }
+      tokenUsable = /^\\d{5,}:[A-Za-z0-9_-]{20,}$/.test(token);
+    } catch { tokenUsable = false; }
   }
-  const telegram_pack_bot = encryptedBotToken && /^[A-Za-z0-9_]{5,32}$/.test(packBot) ? packBot : '';
+  const telegram_pack_bot = tokenUsable && /^[A-Za-z0-9_]{5,32}$/.test(packBot) ? packBot : '';
   return { telegram_id: id, telegram_link: link, training_url, telegram_pack_bot,
     telegram_pack_bot_link: telegram_pack_bot ? `https://t.me/${telegram_pack_bot}?start=pack` : '' };
 }
@@ -1016,8 +1010,38 @@ async function handle(req, env) {
 
     // -- settings --
     if (path === '/api/admin/settings' && m === 'GET') {
+      const hasEncryptedToken = !!String(await getSetting(env, 'telegram_pack_bot_token_enc', '')).trim();
+      const hasEncKey = !!env.ENC_KEY;
+      let telegramPackBotStatus = 'not_configured';
+      let verifiedUsername = '';
+      if (hasEncryptedToken) {
+        if (!hasEncKey) {
+          telegramPackBotStatus = 'enc_key_missing';
+        } else {
+          try {
+            const token = await decrypt(env, await getSetting(env, 'telegram_pack_bot_token_enc', ''));
+            if (!/^\\d{5,}:[A-Za-z0-9_-]{20,}$/.test(token)) throw new Error('invalid token format');
+            const info = await tgPackCall(env, token, 'getMe');
+            if (!info?.is_bot || !/^[A-Za-z0-9_]{5,32}$/.test(info.username || '')) {
+              telegramPackBotStatus = 'token_invalid';
+            } else {
+              verifiedUsername = info.username;
+              const storedUsername = String(await getSetting(env, 'telegram_pack_bot_username', '')).trim();
+              if (storedUsername !== verifiedUsername) {
+                await env.DB.prepare("INSERT OR REPLACE INTO settings (k,v) VALUES ('telegram_pack_bot_username',?)").bind(verifiedUsername).run();
+              }
+              telegramPackBotStatus = 'connected';
+            }
+          } catch (e) {
+            const message = String(e?.message || '');
+            telegramPackBotStatus = /decrypt|ENC_KEY|operation-specific|invalid access/i.test(message)
+              ? 'enc_key_mismatch'
+              : 'telegram_unreachable_or_token_invalid';
+          }
+        }
+      }
       const pi = await publicInfo(env);
-      return json({ max_jobs_per_day: Number(await getSetting(env, 'max_jobs_per_day', '200')), telegram_id: await getSetting(env, 'telegram_id', ''), telegram_link: await getSetting(env, 'telegram_link', ''), training_url: pi.training_url, effective_link: pi.telegram_link, local_processing_mode: (await getSetting(env, 'local_processing_mode', '0')) === '1', telegram_pack_bot_username: pi.telegram_pack_bot || '', telegram_pack_bot_configured: !!pi.telegram_pack_bot });
+      return json({ max_jobs_per_day: Number(await getSetting(env, 'max_jobs_per_day', '200')), telegram_id: await getSetting(env, 'telegram_id', ''), telegram_link: await getSetting(env, 'telegram_link', ''), training_url: pi.training_url, effective_link: pi.telegram_link, local_processing_mode: (await getSetting(env, 'local_processing_mode', '0')) === '1', telegram_pack_bot_username: verifiedUsername || pi.telegram_pack_bot || '', telegram_pack_bot_configured: telegramPackBotStatus === 'connected', telegram_pack_bot_status: telegramPackBotStatus });
     }
     if (path === '/api/admin/settings' && m === 'POST') {
       const b = await readJson(req, 3000);
