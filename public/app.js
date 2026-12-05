@@ -72,7 +72,7 @@ async function apiWithNotFoundRetry(path, opts, attempts = 3) {
 }
 
 // ---------- state ----------
-let me = null, offset = 0, localProcessingMode = false; // offset = server time - local time (ms)
+let me = null, offset = 0, localProcessingMode = false, telegramPackBot = ''; // offset = server time - local time (ms)
 let committedColorEdits = {}; // per-file source color -> replacement color mapping
 function updateLocalProcessingNotice() {
   const notice = $('localProcessingNotice');
@@ -313,7 +313,7 @@ function renderStatus() {
 }
 async function refreshMe() {
   const r = await api('/api/me');
-  if (r.ok) { me = r.j.user; offset = r.j.now * 1000 - Date.now(); localProcessingMode = r.j.local_processing_mode === true; updateLocalProcessingNotice(); renderStatus(); }
+  if (r.ok) { me = r.j.user; telegramPackBot = r.j.telegram_pack_bot || ''; offset = r.j.now * 1000 - Date.now(); localProcessingMode = r.j.local_processing_mode === true; updateLocalProcessingNotice(); renderStatus(); }
 }
 
 // ---------- jobs list ----------
@@ -357,7 +357,7 @@ async function render() {
       ${res?.storageWarning ? `<div class="mut preview-note">${esc(res.storageWarning)}</div>` : ''}
       ${res?.report ? `<details><summary>گزارش فایل‌ها</summary><table>${res.report.map((r) => `<tr><td dir="ltr">${esc(r.name)}</td><td>${r.skipped ? esc(r.skipped) : `${fa(Number(r.changed) || 0)} تغییر · ${((Number(r.size) || 0) / 1024).toFixed(1)}KB ${r.errs?.length ? '<span class="err">' + esc(r.errs.join('; ')) + '</span>' : '✓'}`}</td></tr>`).join('')}</table></details>` : ''}
       <div class="acts">
-        ${canDownload ? `<button class="act-dl" data-a="dl" data-id="${j.id}">${ICON_DL}<span>دانلود پک</span></button>` : ''}
+        ${canDownload ? `<button class="act-dl" data-a="dl" data-id="${j.id}">${ICON_DL}<span>دانلود پک</span></button><button class="sec tg-pack-action" data-a="tg-pack" data-id="${j.id}">✈ پک کن</button>` : ''}
         ${canDownload && res?.preview ? `<button class="sec" data-a="dlp" data-id="${j.id}">دانلود پیش‌نمایش</button>` : ''}
         ${awaitingComplete ? `<button data-a="complete" data-id="${j.id}">ثبت تکمیل و فعال‌سازی دانلود</button>` : ''}
         ${j.status === 'plan_ready' && j.error && !res?.zip ? `<button class="sec" data-a="retry-build" data-id="${j.id}">تلاش مجدد ساخت</button>` : ''}
@@ -385,6 +385,95 @@ function download(blob, name) {
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 const safeName = (n) => String(n || '').replace(/\.zip$/i, '').replace(/[^\w\-؀-ۿ]+/g, '_').slice(0, 40) || 'pack';
+
+
+function closeTelegramPackDialog() {
+  const d = document.getElementById('tgPackDialog');
+  if (d) { try { d.close(); } catch {} d.remove(); }
+}
+function telegramPackDialog(job, botName) {
+  closeTelegramPackDialog();
+  const botLink = botName ? `https://t.me/${encodeURIComponent(botName)}?start=pack` : '';
+  const d = document.createElement('dialog');
+  d.id = 'tgPackDialog';
+  d.className = 'tg-pack-dialog';
+  d.innerHTML = `<form method="dialog" class="tg-pack-panel">
+    <button class="tg-pack-close" value="cancel" aria-label="بستن">×</button>
+    <div class="tg-pack-kicker">TELEGRAM PACK BUILDER</div>
+    <h2>ساخت پک در تلگرام</h2>
+    <p class="mut">۱) ابتدا ربات پک‌ساز را باز کن و حتماً روی Start بزن؛ بدون Start امکان ساخت پک وجود ندارد.</p>
+    <a class="tg-pack-link" href="${botLink}" target="_blank" rel="noopener noreferrer">۱. باز کردن ربات پک‌ساز @${esc(botName || '')} و زدن Start ↗</a>
+    <p class="mut">۲) سپس برای پیدا کردن شناسه عددی حساب تلگرامت، ربات @myidbot را باز کن و دستور /start را بفرست.</p>
+    <a class="tg-pack-link secondary" href="https://t.me/myidbot" target="_blank" rel="noopener noreferrer">۲. باز کردن @myidbot برای دریافت آیدی عددی ↗</a>
+    <label for="tgPackUid">آیدی عددی تلگرام</label>
+    <input id="tgPackUid" inputmode="numeric" autocomplete="off" placeholder="مثلاً 123456789" maxlength="15" required>
+    <label for="tgPackTitle">عنوان پک</label>
+    <input id="tgPackTitle" maxlength="64" value="${esc(job.name || '')}" placeholder="عنوان نمایشی پک" required>
+    <label for="tgPackName">لینک یا نام پک</label>
+    <input id="tgPackName" dir="ltr" maxlength="180" placeholder="https://t.me/addemoji/MyPack" required>
+    <p class="mut">توکن ربات را مدیر در پنل مدیریت ثبت می‌کند و کاربران آن را نمی‌بینند. نام کاربری ربات خودکار از روی توکن خوانده می‌شود و به انتهای نام پک اضافه خواهد شد. کاربر فقط آیدی عددی، عنوان پک و لینک/نام پک را وارد می‌کند.</p>
+    <div id="tgPackProgress" class="tg-pack-progress" role="status" aria-live="polite"></div>
+    <div class="tg-pack-actions">
+      <button type="button" class="sec" id="tgPackCancel">انصراف</button>
+      <button type="button" class="main" id="tgPackStart">شروع ساخت پک</button>
+    </div>
+  </form>`;
+  document.body.appendChild(d);
+  d.showModal();
+  d.querySelector('#tgPackCancel').onclick = closeTelegramPackDialog;
+  d.querySelector('form').addEventListener('submit', e => { e.preventDefault(); });
+  d.querySelector('#tgPackStart').onclick = async () => {
+    const btn = d.querySelector('#tgPackStart');
+    const progress = d.querySelector('#tgPackProgress');
+    const telegram_uid = d.querySelector('#tgPackUid').value.trim().replace(/[۰-۹]/g, c => String(c.charCodeAt(0)-0x06f0)).replace(/[٠-٩]/g, c => String(c.charCodeAt(0)-0x0660));
+    const title = d.querySelector('#tgPackTitle').value.trim();
+    const pack_link = d.querySelector('#tgPackName').value.trim();
+    if (!/^\d{5,15}$/.test(telegram_uid)) { progress.textContent = 'آیدی عددی معتبر نیست؛ آن را از @myidbot کپی کن.'; return; }
+    if (!title || title.length > 64 || !pack_link) { progress.textContent = 'عنوان و لینک پک را کامل وارد کن.'; return; }
+    btn.disabled = true; d.querySelector('#tgPackCancel').disabled = true;
+    progress.textContent = 'در حال خواندن فایل‌های پک خروجی…';
+    try {
+      const result = await getLocalResult(job.id);
+      if (!result?.zip) throw new Error('فایل ZIP خروجی در این مرورگر پیدا نشد.');
+      if (!globalThis.JSZip) throw new Error('کتابخانه ZIP بارگذاری نشده است؛ صفحه را تازه‌سازی کن.');
+      const zip = await JSZip.loadAsync(await result.zip.arrayBuffer());
+      const entries = Object.values(zip.files).filter(f => !f.dir && /\.tgs$/i.test(f.name)).sort((x,y) => x.name.localeCompare(y.name, undefined, {numeric:true}));
+      if (!entries.length) throw new Error('در ZIP خروجی فایل TGS پیدا نشد.');
+      if (entries.length > 200) throw new Error('تلگرام حداکثر ۲۰۰ فایل در هر پک می‌پذیرد.');
+      const pack = await api('/api/telegram-packs', { method:'POST', body: JSON.stringify({ source_job_id: job.id, telegram_uid, title, pack_link }) });
+      if (!pack.ok) throw new Error(pack.j?.error || 'ساخت درخواست پک ناموفق بود.');
+      const packId = pack.j.id;
+      progress.textContent = `در حال آپلود فایل‌ها به سرور: ۰ از ${fa(entries.length)}`;
+      for (let i=0; i<entries.length; i++) {
+        const bytes = await entries[i].async('uint8array');
+        if (bytes.byteLength > 65536) throw new Error(`فایل ${entries[i].name} بیشتر از ۶۴ کیلوبایت است و تلگرام قبول نمی‌کند.`);
+        const uploaded = await api(`/api/telegram-packs/${packId}/files?idx=${i}&name=${encodeURIComponent(entries[i].name.split('/').pop())}`, { method:'POST', body: bytes, headers:{'content-type':'application/octet-stream'} });
+        if (!uploaded.ok) throw new Error(uploaded.j?.error || `آپلود فایل ${i+1} ناموفق بود.`);
+        progress.textContent = `در حال آپلود فایل‌ها به سرور: ${fa(i+1)} از ${fa(entries.length)}`;
+      }
+      const started = await api(`/api/telegram-packs/${packId}/start`, { method:'POST', body: JSON.stringify({}) });
+      if (!started.ok) throw new Error(started.j?.error || 'شروع پردازش ناموفق بود.');
+      progress.textContent = 'فایل‌ها دریافت شدند؛ در حال ساخت پک در تلگرام…';
+      let finalState = null;
+      for (let n=0; n<900; n++) {
+        await wait(2000);
+        const state = await api(`/api/telegram-packs/${packId}`);
+        if (!state.ok) throw new Error(state.j?.error || 'دریافت وضعیت پردازش ناموفق بود.');
+        finalState = state.j;
+        progress.textContent = `${finalState.progress || 'در حال پردازش…'} · ${fa(finalState.done || 0)} از ${fa(finalState.total || entries.length)}`;
+        if (finalState.status === 'done') break;
+        if (finalState.status === 'failed') throw new Error(finalState.error || 'ساخت پک ناموفق شد.');
+      }
+      if (finalState?.status !== 'done') throw new Error('زمان انتظار به پایان رسید؛ وضعیت پک را بعداً دوباره بررسی کن.');
+      progress.innerHTML = `پک با موفقیت ساخته شد ✓<br><a href="${esc(finalState.link)}" target="_blank" rel="noopener noreferrer">باز کردن پک در تلگرام ↗</a>`;
+      btn.textContent = 'پک ساخته شد';
+      toast('پک تلگرام با موفقیت ساخته شد ✓');
+    } catch (err) {
+      progress.textContent = err?.message || 'خطای ناشناخته';
+      btn.disabled = false; d.querySelector('#tgPackCancel').disabled = false;
+    }
+  };
+}
 
 async function completeJob(j, result) {
   if (!result?.zip) { toast('فایل ZIP پیدا نشد'); return false; }
@@ -420,6 +509,14 @@ $('jobs').addEventListener('click', async (e) => {
   const b = e.target.closest('button'); if (!b) return;
   const id = b.dataset.id, j = jobs.find((x) => x.id === id); if (!j) return;
   if (b.dataset.a === 'dl') { const r = await getLocalResult(id); download(r?.zip, safeName(j.name) + '_new.zip'); }
+  if (b.dataset.a === 'tg-pack') {
+    if (!telegramPackBot) {
+      const pubInfo = await api('/api/public');
+      telegramPackBot = pubInfo.ok ? (pubInfo.j.telegram_pack_bot || '') : '';
+    }
+    if (!telegramPackBot) { toast('مدیر هنوز ربات ساخت پک تلگرام را تنظیم نکرده است.'); return; }
+    telegramPackDialog(j, telegramPackBot);
+  }
   if (b.dataset.a === 'dlp') { const r = await getLocalResult(id); download(r?.preview, safeName(j.name) + '_preview.png'); }
   if (b.dataset.a === 'complete') {
     try { const r = await getLocalResult(id); await completeJob(j, r); }

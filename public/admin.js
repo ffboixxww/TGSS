@@ -183,6 +183,7 @@ async function loadSettings() {
   const r = await api('settings'); if (!r.ok) return;
   $('maxday').value = r.max_jobs_per_day; $('s_tgid').value = r.telegram_id || ''; $('s_tglink').value = r.telegram_link || '';
   $('s_training').value = r.training_url || '';
+  $('packBotStatus').textContent = r.telegram_pack_bot_configured ? `ربات متصل: @${r.telegram_pack_bot_username || 'نامشخص'} ✓` : 'هنوز توکن ربات ثبت نشده است.';
   $('s_localProcessingMode').checked = r.local_processing_mode === true;
   $('localModeMsg').textContent = r.local_processing_mode ? 'حالت پردازش محلی فعال است ✓' : 'حالت فعلی پروژه فعال است.';
 }
@@ -190,6 +191,19 @@ $('saveTg').onclick = async () => {
   const r = await api('settings', 'POST', { telegram_id: $('s_tgid').value, telegram_link: $('s_tglink').value });
   $('tgmsg').textContent = r.ok ? 'ذخیره شد ✓' : (r.error || 'خطا'); if (r.ok) loadSettings();
 };
+
+$('savePackBot').onclick = async () => {
+  const token = $('s_packBotToken').value.trim();
+  if (!token) { $('packBotMsg').textContent = 'توکن را وارد کن.'; return; }
+  $('savePackBot').disabled = true; $('packBotMsg').textContent = 'در حال اعتبارسنجی…';
+  try {
+    const r = await api('settings', 'POST', { telegram_pack_bot_token: token });
+    $('packBotMsg').textContent = r.ok ? 'ربات با موفقیت ذخیره شد ✓' : (r.error || 'ذخیره ناموفق بود');
+    if (r.ok) { $('s_packBotToken').value = ''; await loadSettings(); }
+  } catch { $('packBotMsg').textContent = 'ارتباط با سرور برقرار نشد.'; }
+  finally { $('savePackBot').disabled = false; }
+};
+
 $('saveTraining').onclick = async () => {
   const value = $('s_training').value.trim();
   const r = await api('settings', 'POST', { training_url: value });

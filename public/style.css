@@ -562,3 +562,70 @@ body.color-modal-open{overflow:hidden}
   .color-dialog-foot>span{max-width:46%;font-size:9px}
   .color-dialog-foot button{padding:9px 12px;font-size:11px}
 }
+
+
+/* Telegram pack action and accessible progress dialog */
+.tg-pack-action{font-size:12px!important;padding:8px 12px!important;min-height:34px!important;border-radius:10px!important;white-space:nowrap}
+.tg-pack-dialog{width:min(520px,calc(100vw - 28px));max-width:none;max-height:min(88vh,760px);padding:0;border:1px solid var(--line);border-radius:20px;background:var(--card);color:var(--text);box-shadow:0 24px 80px #0008}
+.tg-pack-dialog::backdrop{background:#020617aa;backdrop-filter:blur(5px)}
+.tg-pack-panel{position:relative;display:flex;flex-direction:column;gap:10px;padding:24px;max-height:88vh;overflow:auto}
+.tg-pack-panel h2{font-size:21px;margin:0}
+.tg-pack-panel label{font-size:13px;font-weight:700;margin-top:4px}
+.tg-pack-panel input{width:100%;min-height:43px;border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--bg);color:var(--text);outline:none}
+.tg-pack-panel input:focus{border-color:var(--accent,#22c7d7);box-shadow:0 0 0 3px #22c7d722}
+.tg-pack-kicker{font-size:10px;letter-spacing:1.8px;color:var(--accent,#22c7d7);font-weight:800}
+.tg-pack-close{position:absolute;top:12px;left:12px;width:34px;height:34px;border:0;border-radius:10px;background:var(--soft);color:var(--text);font-size:22px;cursor:pointer}
+.tg-pack-link{display:block;text-decoration:none;color:var(--accent,#22c7d7);font-size:13px;font-weight:700;border:1px solid var(--line);border-radius:11px;padding:11px 13px}
+.tg-pack-link.secondary{color:var(--text)}
+.tg-pack-panel .mut{font-size:12px;line-height:1.8}
+.tg-pack-progress{min-height:24px;padding:9px 11px;border-radius:10px;background:var(--soft);font-size:12px;line-height:1.8;overflow-wrap:anywhere}
+.tg-pack-progress a{color:var(--accent,#22c7d7);font-weight:800}
+.tg-pack-actions{display:flex;gap:9px;justify-content:flex-end;margin-top:4px}
+.tg-pack-actions button{min-height:40px}
+@media(max-width:520px){.tg-pack-panel{padding:20px 16px}.tg-pack-actions{display:grid;grid-template-columns:1fr 1.5fr}.tg-pack-action{padding:7px 9px!important}}
+
+
+/* Telegram pack action row: compact controls in one aligned row */
+.job .acts{
+  display:flex;
+  flex-wrap:nowrap;
+  align-items:stretch;
+  gap:6px;
+}
+.job .acts button{
+  flex:0 1 auto;
+  min-width:0;
+  min-height:34px;
+  padding:6px 9px;
+  border-radius:9px;
+  font-size:10px;
+  line-height:1.35;
+  white-space:nowrap;
+}
+.job .acts .act-dl{
+  flex:1 1 112px;
+  min-width:86px;
+}
+.job .acts .tg-pack-action{
+  flex:0 0 auto;
+  min-width:70px;
+  padding:6px 9px!important;
+  border:1px solid color-mix(in srgb,var(--pri) 45%,var(--br));
+  background:color-mix(in srgb,var(--pri) 10%,var(--surface));
+  color:var(--pri);
+  font-weight:800;
+}
+.job .acts .tg-pack-action:hover{
+  background:var(--pri);
+  color:#fff;
+}
+.job .acts .act-del,
+.job .acts [data-a="dlp"]{
+  padding-inline:8px;
+}
+@media(max-width:390px){
+  .job .acts{gap:4px}
+  .job .acts button{font-size:9px;padding:6px 6px}
+  .job .acts .act-dl{min-width:76px}
+  .job .acts .tg-pack-action{min-width:60px;padding:6px 5px!important}
+}
