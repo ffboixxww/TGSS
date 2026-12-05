@@ -1,0 +1,26 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { okBase } from '../src/worker.js';
+
+test('allows HTTPS public provider endpoints', () => {
+  assert.equal(okBase('https://api.openai.com/v1'), true);
+  assert.equal(okBase('https://openrouter.ai/api/v1'), true);
+  assert.equal(okBase('https://gateway.example-provider.com/v1'), true);
+  assert.equal(okBase(''), true);
+});
+
+test('blocks local, private, metadata and IP-literal endpoints', () => {
+  for (const value of [
+    'http://api.openai.com/v1',
+    'https://localhost',
+    'https://service.local',
+    'https://metadata.google.internal',
+    'https://127.0.0.1',
+    'https://10.0.0.2',
+    'https://[::1]',
+    'https://2130706433',
+    'https://user:pass@api.example.com',
+    'https://api.example.com/path?token=x',
+    'https://api.example.com:8443/v1',
+  ]) assert.equal(okBase(value), false, value);
+});

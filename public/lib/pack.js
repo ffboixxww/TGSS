@@ -48,6 +48,12 @@ function validateLottieJson(json, name) {
       (json.assets && (!Array.isArray(json.assets) || json.assets.length > 2000))) {
     throw new Error('ساختار انیمیشن معتبر نیست: ' + name);
   }
+  // Telegram TGS is vector-only. Reject image assets with paths/data URLs so a
+  // crafted Lottie file cannot make the renderer fetch arbitrary external resources.
+  if (Array.isArray(json.assets) && json.assets.some((asset) => asset && typeof asset === 'object' &&
+      !Array.isArray(asset) && typeof asset.p === 'string' && asset.p.trim())) {
+    throw new Error('فایل TGS شامل منبع تصویر خارجی یا تعبیه‌شده است و پشتیبانی نمی‌شود: ' + name);
+  }
   // Iterative traversal avoids recursive stack overflow on hostile/deep JSON.
   const stack = [{ value: json, depth: 0 }];
   let nodes = 0;

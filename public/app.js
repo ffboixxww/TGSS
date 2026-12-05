@@ -1,4 +1,5 @@
-import { readPack, analyse, build, previewSheet } from './lib/pack.js';
+import { readPack, analyse, build, previewSheet, renderFrame } from './lib/pack.js';
+import { extractLottieColors, applyColorEditsToEntries, applyColorEditsToJson, hasColorEdits, normalizeHex, COLOR_PRESETS } from './lib/colors.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -72,6 +73,7 @@ async function apiWithNotFoundRetry(path, opts, attempts = 3) {
 
 // ---------- state ----------
 let me = null, offset = 0, localProcessingMode = false; // offset = server time - local time (ms)
+let committedColorEdits = {}; // per-file source color -> replacement color mapping
 function updateLocalProcessingNotice() {
   const notice = $('localProcessingNotice');
   if (notice) notice.hidden = !localProcessingMode;
@@ -80,7 +82,7 @@ let jobs = [], jobsKey = 'jobs';
 const ui = new Map();                // id -> {text, building, tried}
 const previewUrls = new Map();
 let building = false, tickTimer = null, pollTimer = null, retentionTimer = null, modeTimer = null;
-const loadJobs = () => { try { const v = JSON.parse(localStorage.getItem(jobsKey) || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } };
+const loadJobs = () => { try { const v = JSON.parse(localStorage.getItem(jobsKey) || '[]'); return Array.isArray(v) ? v.filter((j) => j && typeof j === 'object' && /^[a-f0-9]{32}$/.test(String(j.id || ''))).map((j) => ({ ...j, id: String(j.id), status: ['queued','analyzing','plan_ready','waiting_keys','failed'].includes(j.status) ? j.status : 'failed', name: String(j.name || 'پک بدون نام').slice(0, 240), created_at: Number(j.created_at) || 0, error: String(j.error || '').slice(0, 1000), notes: String(j.notes || '').slice(0, 1000) })) : []; } catch { return []; } };
 const saveJobs = () => { try { localStorage.setItem(jobsKey, JSON.stringify(jobs)); } catch {} };
 const nowSec = () => (Date.now() + offset) / 1000;
 const DAY_SEC = 86400;
@@ -135,6 +137,37 @@ async function rekeyLocalJob(fromId, toId, job) {
 }
 
 // Browser-only originals/results are removed after 24h too. Server/D1 cleanup is authoritative.
+async function initUserJobStore() {
+  const legacyKey = 'jobs:' + me.username;
+  const scopedKey = 'jobs:' + me.id;
+  // Migrate only entries whose IndexedDB ownership marker matches this exact account.
+  // This prevents a deleted-and-recreated username from inheriting another account's history.
+  try {
+    if (!localStorage.getItem(scopedKey)) {
+      let legacy = [];
+      try { const parsed = JSON.parse(localStorage.getItem(legacyKey) || '[]'); if (Array.isArray(parsed)) legacy = parsed; } catch {}
+      const safe = [];
+      let storeReadable = true;
+      for (const job of legacy) {
+        const id = String(job?.id || '');
+        if (!/^[a-f0-9]{32}$/.test(id)) continue;
+        let meta;
+        try { meta = await idb.get('meta:' + id); }
+        catch { storeReadable = false; break; }
+        if (meta?.owner_id === me.id) safe.push(job);
+        else if (meta?.owner_id && meta.owner_id !== me.id) await deleteLocalArtifacts(id);
+      }
+      // If IndexedDB was unavailable, retain the legacy key for a later safe retry.
+      if (storeReadable) {
+        localStorage.setItem(scopedKey, JSON.stringify(safe));
+        if (legacyKey !== scopedKey) localStorage.removeItem(legacyKey);
+      }
+    }
+  } catch (e) { console.warn('user-scoped local history migration failed', e); }
+  jobsKey = scopedKey;
+  jobs = loadJobs();
+}
+
 async function restoreLocalJobsFromIdb() {
   const known = new Set(jobs.map((j) => j.id));
   try {
@@ -207,18 +240,20 @@ export function start(c) { ctx = c; enterApp(c.data).catch((e) => { console.erro
 export function stop() {
   clearInterval(tickTimer); clearInterval(retentionTimer); clearInterval(modeTimer); clearTimeout(pollTimer);
   for (const u of previewUrls.values()) URL.revokeObjectURL(u);
-  previewUrls.clear(); seenJobs.clear(); me = null; localProcessingMode = false; updateLocalProcessingNotice();
+  previewUrls.clear(); seenJobs.clear(); me = null; localProcessingMode = false;
+  closeColorModal(true); colorEntries = []; savedColors = []; committedColorEdits = {};
+  updateColorEditBadge(); updateLocalProcessingNotice();
 }
 async function enterApp(data) {
   me = data.user; offset = data.now * 1000 - Date.now();
   localProcessingMode = data.local_processing_mode === true;
   updateLocalProcessingNotice();
-  jobsKey = 'jobs:' + me.username; jobs = loadJobs();
+  await initUserJobStore();
   for (const j of jobs) if (j.built === undefined) j.built = false;
   await restoreLocalJobsFromIdb();
   await pruneExpiredLocalJobs();
   $('uname').textContent = me.username; $('avatar').textContent = me.username[0] || '?';
-  setupUpload(); setupFilePickers();
+  setupUpload(); setupFilePickers(); setupColorEditor(); updateColorEditBadge();
   renderStatus(); await render(); poll();
   clearInterval(tickTimer); tickTimer = setInterval(renderStatus, 20000);
   clearInterval(modeTimer); modeTimer = setInterval(() => refreshMe().catch((e) => console.warn('mode refresh failed', e)), 60000);
@@ -320,7 +355,7 @@ async function render() {
       ${res?.preview ? `<div class="job-preview"><span class="mut">پیش‌نمایش پک ساخته‌شده</span><img data-prev="${j.id}" alt="پیش‌نمایش پک ساخته‌شده"></div>` : ''}
       ${res?.previewError ? `<div class="mut preview-note">${esc(res.previewError)}</div>` : ''}
       ${res?.storageWarning ? `<div class="mut preview-note">${esc(res.storageWarning)}</div>` : ''}
-      ${res?.report ? `<details><summary>گزارش فایل‌ها</summary><table>${res.report.map((r) => `<tr><td dir="ltr">${esc(r.name)}</td><td>${r.skipped ? esc(r.skipped) : `${r.changed} تغییر · ${(r.size / 1024).toFixed(1)}KB ${r.errs?.length ? '<span class="err">' + esc(r.errs.join('; ')) + '</span>' : '✓'}`}</td></tr>`).join('')}</table></details>` : ''}
+      ${res?.report ? `<details><summary>گزارش فایل‌ها</summary><table>${res.report.map((r) => `<tr><td dir="ltr">${esc(r.name)}</td><td>${r.skipped ? esc(r.skipped) : `${fa(Number(r.changed) || 0)} تغییر · ${((Number(r.size) || 0) / 1024).toFixed(1)}KB ${r.errs?.length ? '<span class="err">' + esc(r.errs.join('; ')) + '</span>' : '✓'}`}</td></tr>`).join('')}</table></details>` : ''}
       <div class="acts">
         ${canDownload ? `<button class="act-dl" data-a="dl" data-id="${j.id}">${ICON_DL}<span>دانلود پک</span></button>` : ''}
         ${canDownload && res?.preview ? `<button class="sec" data-a="dlp" data-id="${j.id}">دانلود پیش‌نمایش</button>` : ''}
@@ -455,11 +490,16 @@ function setupUpload() {
 
   const resetFile = (message) => {
     input.value = '';
+    committedColorEdits = {};
+    updateColorEditBadge();
+    const colorBtn = $('openColorEditor'); if (colorBtn) colorBtn.disabled = true;
     name.textContent = `فقط فایل ZIP · حداکثر ${MAX_ZIP_FA}`;
     if (message) toast(message);
   };
   const acceptFile = (file) => {
     if (!file) { resetFile(); return false; }
+    committedColorEdits = {};
+    updateColorEditBadge();
     if (!/\.zip$/i.test(file.name)) {
       resetFile('فقط فایل ZIP قابل قبول است');
       return false;
@@ -469,6 +509,7 @@ function setupUpload() {
       return false;
     }
     name.textContent = `${file.name} · ${(file.size / 1024 / 1024).toFixed(2)} MB`;
+    const colorBtn = $('openColorEditor'); if (colorBtn) colorBtn.disabled = false;
     toast('فایل ZIP با موفقیت آپلود شد ✓');
     return true;
   };
@@ -497,6 +538,350 @@ function setupUpload() {
       }
     });
   }
+}
+
+
+// ---------- per-emoji color editor ----------
+let colorEntries = [], draftColorEdits = {}, savedColors = [], selectedColorIndex = 0;
+let selectedSourceColor = '', selectedNewColor = '#3B82F6', wheelState = { h: 215, s: .8, v: 1 };
+let colorThumbObserver = null, colorPreviewTimer = null, colorWheelReady = false;
+
+const cloneColorEdits = (value) => {
+  try { return JSON.parse(JSON.stringify(value || {})); } catch { return {}; }
+};
+function colorEditCount(value) {
+  if (!value || typeof value !== 'object') return 0;
+  return Object.values(value).filter((map) => map && Object.entries(map).some(([a, b]) => normalizeHex(a) && normalizeHex(b) && normalizeHex(a) !== normalizeHex(b))).length;
+}
+function updateColorEditBadge() {
+  const button = $('openColorEditor'), summary = $('colorEditsSummary');
+  if (button) button.disabled = !($('pack')?.files?.[0]);
+  const count = colorEditCount(committedColorEdits);
+  if (summary) {
+    summary.hidden = !count;
+    summary.textContent = count ? `${fa(count)} ایموجی دارای تغییر رنگ` : '';
+  }
+}
+function emojiFileLabel(entry) {
+  return String(entry?.name || '').split('/').pop().replace(/\.tgs$/i, '') || 'بدون نام';
+}
+function hsvToRgb(h, s, v) {
+  const c = v * s, x = c * (1 - Math.abs((h / 60) % 2 - 1)), m = v - c;
+  let rgb;
+  if (h < 60) rgb = [c, x, 0];
+  else if (h < 120) rgb = [x, c, 0];
+  else if (h < 180) rgb = [0, c, x];
+  else if (h < 240) rgb = [0, x, c];
+  else if (h < 300) rgb = [x, 0, c];
+  else rgb = [c, 0, x];
+  return rgb.map((n) => Math.round((n + m) * 255));
+}
+function rgbToHex(rgb) { return '#' + rgb.map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('').toUpperCase(); }
+function hexToHsv(hex) {
+  const h = normalizeHex(hex) || '#3B82F6';
+  const r = parseInt(h.slice(1, 3), 16) / 255, g = parseInt(h.slice(3, 5), 16) / 255, b = parseInt(h.slice(5, 7), 16) / 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+  let hue = 0;
+  if (d) {
+    if (max === r) hue = 60 * (((g - b) / d) % 6);
+    else if (max === g) hue = 60 * ((b - r) / d + 2);
+    else hue = 60 * ((r - g) / d + 4);
+  }
+  return { h: (hue + 360) % 360, s: max ? d / max : 0, v: max };
+}
+function drawColorWheel() {
+  const canvas = $('colorWheel');
+  if (!canvas) return;
+  const ctx2 = canvas.getContext('2d');
+  if (!ctx2) return;
+  const w = canvas.width, h = canvas.height, cx = w / 2, cy = h / 2, radius = Math.min(w, h) / 2 - 5;
+  const image = ctx2.createImageData(w, h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const dx = x - cx, dy = y - cy, dist = Math.sqrt(dx * dx + dy * dy), at = (y * w + x) * 4;
+    if (dist <= radius) {
+      const hue = (Math.atan2(dy, dx) * 180 / Math.PI + 360) % 360;
+      const sat = Math.min(1, dist / radius);
+      const rgb = hsvToRgb(hue, sat, wheelState.v);
+      image.data[at] = rgb[0]; image.data[at + 1] = rgb[1]; image.data[at + 2] = rgb[2]; image.data[at + 3] = 255;
+    } else image.data[at + 3] = 0;
+  }
+  ctx2.clearRect(0, 0, w, h); ctx2.putImageData(image, 0, 0);
+  const angle = wheelState.h * Math.PI / 180, px = cx + Math.cos(angle) * wheelState.s * radius, py = cy + Math.sin(angle) * wheelState.s * radius;
+  ctx2.beginPath(); ctx2.arc(px, py, 8, 0, Math.PI * 2); ctx2.lineWidth = 3; ctx2.strokeStyle = '#fff'; ctx2.stroke();
+  ctx2.beginPath(); ctx2.arc(px, py, 10.5, 0, Math.PI * 2); ctx2.lineWidth = 1.5; ctx2.strokeStyle = 'rgba(0,0,0,.65)'; ctx2.stroke();
+  colorWheelReady = true;
+}
+function setNewColor(hex) {
+  const valid = normalizeHex(hex);
+  if (!valid) return;
+  wheelState = hexToHsv(valid);
+  selectedNewColor = valid;
+  const brightness = $('colorBrightness');
+  if (brightness) brightness.value = String(Math.max(0, Math.min(100, Math.round(wheelState.v * 100))));
+  drawColorWheel();
+  $('colorHexValue').textContent = valid;
+  $('colorHexValue').style.setProperty('--swatch', valid);
+  scheduleColorPreview();
+}
+function updateColorFromWheel(e) {
+  const canvas = $('colorWheel'), rect = canvas.getBoundingClientRect();
+  const scaleX = canvas.width / rect.width, scaleY = canvas.height / rect.height;
+  const x = (e.clientX - rect.left) * scaleX - canvas.width / 2;
+  const y = (e.clientY - rect.top) * scaleY - canvas.height / 2;
+  const radius = Math.min(canvas.width, canvas.height) / 2 - 5;
+  const distance = Math.min(radius, Math.sqrt(x * x + y * y));
+  wheelState.h = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+  wheelState.s = distance / radius;
+  selectedNewColor = rgbToHex(hsvToRgb(wheelState.h, wheelState.s, wheelState.v));
+  drawColorWheel();
+  $('colorHexValue').textContent = selectedNewColor;
+  scheduleColorPreview();
+}
+function paintEmojiThumb(canvas, index) {
+  if (!canvas || canvas.dataset.rendered === '1') return;
+  const entry = colorEntries[index];
+  if (!entry) return;
+  try {
+    const rendered = renderFrame(entry.json, Math.floor((Number(entry.json.ip) || 0) + ((Number(entry.json.op) || 60) - (Number(entry.json.ip) || 0)) * .2), 72, 'rgba(0,0,0,0)');
+    const c = canvas.getContext('2d');
+    if (c) { c.clearRect(0, 0, canvas.width, canvas.height); c.drawImage(rendered, 0, 0, canvas.width, canvas.height); }
+    canvas.dataset.rendered = '1';
+  } catch (e) {
+    canvas.dataset.rendered = '1';
+    canvas.dataset.error = '1';
+  }
+}
+function renderColorEmojiList() {
+  const list = $('colorEmojiList');
+  if (!list) return;
+  const previousScrollTop = list.scrollTop;
+  if (colorThumbObserver) { colorThumbObserver.disconnect(); colorThumbObserver = null; }
+  list.innerHTML = colorEntries.map((entry, index) => {
+    const edits = draftColorEdits[entry.name] || {};
+    const changed = Object.entries(edits).some(([a, b]) => normalizeHex(a) && normalizeHex(b) && normalizeHex(a) !== normalizeHex(b));
+    return `<button type="button" class="color-emoji-row${index === selectedColorIndex ? ' active' : ''}" data-color-index="${index}">
+      <canvas class="color-emoji-thumb" width="72" height="72" data-thumb-index="${index}" aria-hidden="true"></canvas>
+      <span class="color-emoji-row-copy"><b>${esc(emojiFileLabel(entry))}</b><small>${fa(entry.colors?.length || 0)} رنگ قابل‌تشخیص</small></span>
+      ${changed ? '<span class="color-row-edited">ویرایش‌شده</span>' : ''}
+    </button>`;
+  }).join('');
+  $('colorEmojiCount').textContent = `${fa(colorEntries.length)} ایموجی`;
+  list.scrollTop = previousScrollTop;
+  const canvases = [...list.querySelectorAll('canvas[data-thumb-index]')];
+  if ('IntersectionObserver' in window) {
+    colorThumbObserver = new IntersectionObserver((records) => {
+      for (const record of records) if (record.isIntersecting) {
+        const c = record.target; paintEmojiThumb(c, Number(c.dataset.thumbIndex)); colorThumbObserver?.unobserve(c);
+      }
+    }, { root: list, rootMargin: '100px' });
+    canvases.forEach((c) => colorThumbObserver.observe(c));
+  } else canvases.forEach((c) => paintEmojiThumb(c, Number(c.dataset.thumbIndex)));
+}
+function renderSourceSwatches() {
+  const entry = colorEntries[selectedColorIndex], box = $('colorSourceSwatches');
+  if (!entry || !box) return;
+  if (!entry.colors?.length) { box.innerHTML = '<span class="mut">رنگ قابل‌تغییری در ساختار این ایموجی پیدا نشد.</span>'; return; }
+  const edits = draftColorEdits[entry.name] || {};
+  box.innerHTML = entry.colors.map((c) => {
+    const next = normalizeHex(edits[c.hex] || '');
+    return `<button type="button" class="color-source-swatch${selectedSourceColor === c.hex ? ' active' : ''}" data-source-color="${esc(c.hex)}" title="${esc(c.hex)}">
+      <i style="--chip:${esc(c.hex)}"></i><span dir="ltr">${esc(c.hex)}</span>${next ? `<span class="color-swatch-arrow">←</span><i class="color-new-chip" style="--chip:${next}"></i>` : ''}
+      <small>${fa(Number(c.count) || 0)}×</small>
+    </button>`;
+  }).join('');
+}
+function renderColorPreview() {
+  const entry = colorEntries[selectedColorIndex], canvas = $('colorPreviewCanvas');
+  if (!entry || !canvas) return;
+  try {
+    const json = JSON.parse(entry.text);
+    const edits = { ...(draftColorEdits[entry.name] || {}) };
+    if (selectedSourceColor && selectedNewColor !== selectedSourceColor) edits[selectedSourceColor] = selectedNewColor;
+    applyColorEditsToJson(json, edits);
+    const previewFrame = Math.floor((Number(json.ip) || 0) + ((Number(json.op) || 60) - (Number(json.ip) || 0)) * .2);
+    const rendered = renderFrame(json, previewFrame, 256, 'rgba(0,0,0,0)');
+    const c = canvas.getContext('2d');
+    if (c) { c.clearRect(0, 0, canvas.width, canvas.height); c.drawImage(rendered, 0, 0, canvas.width, canvas.height); }
+  } catch (e) {
+    console.warn('color preview failed', e);
+    $('colorEditorMessage').textContent = 'پیش‌نمایش این ایموجی در مرورگر قابل رندر نیست؛ فایل اصلی دست‌نخورده می‌ماند.';
+  }
+}
+function scheduleColorPreview() {
+  clearTimeout(colorPreviewTimer);
+  colorPreviewTimer = setTimeout(renderColorPreview, 110);
+}
+function renderColorSelection() {
+  const entry = colorEntries[selectedColorIndex];
+  if (!entry) return;
+  $('colorSelectedName').textContent = emojiFileLabel(entry);
+  const edits = draftColorEdits[entry.name] || {};
+  const changed = Object.entries(edits).some(([a, b]) => normalizeHex(a) && normalizeHex(b) && normalizeHex(a) !== normalizeHex(b));
+  $('colorSelectedChanged').hidden = !changed;
+  renderSourceSwatches();
+  renderColorPreview();
+  renderColorEmojiList();
+}
+function selectEmoji(index) {
+  if (!Number.isInteger(index) || !colorEntries[index]) return;
+  selectedColorIndex = index;
+  const entry = colorEntries[index], colors = entry.colors || [];
+  selectedSourceColor = colors[0]?.hex || '';
+  selectedNewColor = selectedSourceColor ? normalizeHex(draftColorEdits[entry.name]?.[selectedSourceColor] || selectedSourceColor) : '#3B82F6';
+  setNewColor(selectedNewColor);
+  renderColorSelection();
+}
+function renderColorPresets() {
+  const box = $('colorPresets');
+  if (!box) return;
+  box.innerHTML = COLOR_PRESETS.map((p) => `<button type="button" class="color-preset" data-preset-hex="${p.hex}" title="${p.name}"><i style="--chip:${p.hex}"></i><span>${p.name}</span></button>`).join('');
+}
+function renderSavedColors() {
+  const box = $('savedColorList');
+  if (!box) return;
+  if (!savedColors.length) { box.innerHTML = '<span class="mut">هنوز رنگی ذخیره نکرده‌ای.</span>'; return; }
+  box.innerHTML = savedColors.map((c) => `<div class="saved-color-item">
+    <button type="button" class="saved-color-select" data-saved-hex="${esc(c.hex)}" title="انتخاب ${esc(c.hex)}"><i style="--chip:${esc(c.hex)}"></i><span><b>${esc(c.name || c.hex)}</b><small dir="ltr">${esc(c.hex)}</small></span></button>
+    <button type="button" class="saved-color-delete" data-saved-delete="${esc(c.id)}" aria-label="حذف رنگ">×</button>
+  </div>`).join('');
+}
+async function loadSavedColors() {
+  const r = await api('/api/me/colors');
+  if (!r.ok) throw new Error(r.j?.error || 'دریافت رنگ‌های ذخیره‌شده ناموفق بود');
+  savedColors = Array.isArray(r.j.colors) ? r.j.colors : [];
+  renderSavedColors();
+}
+function applyCurrentColor() {
+  const entry = colorEntries[selectedColorIndex];
+  if (!entry || !selectedSourceColor) { toast('ابتدا یکی از رنگ‌های اصلی ایموجی را انتخاب کن'); return; }
+  const map = { ...(draftColorEdits[entry.name] || {}) };
+  if (selectedNewColor === selectedSourceColor) delete map[selectedSourceColor];
+  else map[selectedSourceColor] = selectedNewColor;
+  if (Object.keys(map).length) draftColorEdits[entry.name] = map;
+  else delete draftColorEdits[entry.name];
+  $('colorEditorMessage').textContent = 'تغییر رنگ در پیش‌نمایش اعمال شد؛ برای ثبت نهایی تأیید تغییرات را بزن.';
+  renderColorSelection();
+  toast('تغییر رنگ در پیش‌نمایش اعمال شد');
+}
+async function saveCurrentColor() {
+  if (!selectedNewColor) return;
+  const button = $('saveCurrentColor'); button.disabled = true;
+  try {
+    const r = await api('/api/me/colors', { method: 'POST', body: JSON.stringify({ hex: selectedNewColor, name: selectedNewColor }) });
+    if (!r.ok) throw new Error(r.j?.error || 'ذخیره رنگ انجام نشد');
+    await loadSavedColors();
+    toast(r.j.already_saved ? 'این رنگ قبلاً ذخیره شده است' : 'رنگ در حساب شما ذخیره شد ✓');
+  } catch (e) { toast(e.message || 'ذخیره رنگ ناموفق بود'); }
+  finally { button.disabled = false; }
+}
+async function deleteSavedColor(id) {
+  if (!/^[a-f0-9]{32}$/.test(id)) return;
+  try {
+    const r = await api('/api/me/colors/' + id, { method: 'DELETE' });
+    if (!r.ok) throw new Error(r.j?.error || 'حذف رنگ انجام نشد');
+    savedColors = savedColors.filter((c) => c.id !== id);
+    renderSavedColors(); toast('رنگ ذخیره‌شده حذف شد');
+  } catch (e) { toast(e.message || 'حذف رنگ ناموفق بود'); }
+}
+function closeColorModal(discard = true) {
+  const modal = $('colorModal');
+  if (!modal) return;
+  if (discard) draftColorEdits = cloneColorEdits(committedColorEdits);
+  modal.hidden = true; modal.setAttribute('aria-hidden', 'true');
+  document.body.classList.remove('color-modal-open');
+  if (colorThumbObserver) { colorThumbObserver.disconnect(); colorThumbObserver = null; }
+}
+async function openColorModal() {
+  const file = $('pack')?.files?.[0];
+  if (!file) { toast('ابتدا فایل ZIP را انتخاب کن'); return; }
+  const button = $('openColorEditor'); button.disabled = true;
+  button.textContent = 'در حال خواندن ایموجی‌ها…';
+  try {
+    const entries = await readPack(await file.arrayBuffer());
+    colorEntries = entries.map((entry) => ({ ...entry, colors: extractLottieColors(entry.json) }));
+    draftColorEdits = cloneColorEdits(committedColorEdits);
+    selectedColorIndex = 0;
+    savedColors = [];
+    try { await loadSavedColors(); } catch (e) { savedColors = []; renderSavedColors(); toast(e.message || 'رنگ‌های ذخیره‌شده بارگذاری نشدند'); }
+    const modal = $('colorModal');
+    modal.hidden = false; modal.setAttribute('aria-hidden', 'false');
+    document.body.classList.add('color-modal-open');
+    renderColorPresets();
+    renderColorEmojiList();
+    if (colorEntries.length) selectEmoji(0);
+    else $('colorEmojiList').innerHTML = '<div class="empty">ایموجی‌ای در ZIP پیدا نشد.</div>';
+    $('colorEditorMessage').textContent = 'تغییرات تا زمان تأیید فقط پیش‌نویس هستند.';
+    $('cancelColorEdits').focus();
+  } catch (e) {
+    console.error('open color editor failed', e);
+    toast(e.message || 'خواندن ایموجی‌های ZIP ناموفق بود');
+  } finally {
+    button.disabled = !($('pack')?.files?.[0]);
+    button.innerHTML = '<span aria-hidden="true">🎨</span> تغییر رنگ ایموجی‌ها';
+  }
+}
+function setupColorEditor() {
+  const open = $('openColorEditor'), modal = $('colorModal');
+  if (!open || !modal || open.dataset.ready) return;
+  open.dataset.ready = '1';
+  open.addEventListener('click', openColorModal);
+  modal.querySelectorAll('[data-color-close]').forEach((el) => el.addEventListener('click', () => closeColorModal(true)));
+  $('cancelColorEdits').addEventListener('click', () => closeColorModal(true));
+  $('confirmColorEdits').addEventListener('click', () => {
+    committedColorEdits = cloneColorEdits(draftColorEdits);
+    updateColorEditBadge();
+    closeColorModal(false);
+    toast(colorEditCount(committedColorEdits) ? 'تغییرات رنگ ذخیره شد؛ با تحلیل و شروع روی پک اعمال می‌شود' : 'ویرایش رنگی ثبت نشد');
+  });
+  $('colorEmojiList').addEventListener('click', (e) => {
+    const row = e.target.closest('[data-color-index]');
+    if (row) selectEmoji(Number(row.dataset.colorIndex));
+  });
+  $('colorSourceSwatches').addEventListener('click', (e) => {
+    const button = e.target.closest('[data-source-color]');
+    if (!button) return;
+    selectedSourceColor = normalizeHex(button.dataset.sourceColor);
+    const entry = colorEntries[selectedColorIndex];
+    selectedNewColor = normalizeHex(draftColorEdits[entry?.name]?.[selectedSourceColor] || selectedSourceColor) || selectedSourceColor;
+    setNewColor(selectedNewColor);
+    renderSourceSwatches();
+  });
+  $('colorPresets').addEventListener('click', (e) => {
+    const button = e.target.closest('[data-preset-hex]');
+    if (button) setNewColor(button.dataset.presetHex);
+  });
+  $('savedColorList').addEventListener('click', (e) => {
+    const del = e.target.closest('[data-saved-delete]');
+    if (del) { deleteSavedColor(del.dataset.savedDelete); return; }
+    const pick = e.target.closest('[data-saved-hex]');
+    if (pick) setNewColor(pick.dataset.savedHex);
+  });
+  $('saveCurrentColor').addEventListener('click', saveCurrentColor);
+  $('applyCurrentColor').addEventListener('click', applyCurrentColor);
+  const wheel = $('colorWheel');
+  let dragging = false;
+  wheel.addEventListener('pointerdown', (e) => { dragging = true; wheel.setPointerCapture?.(e.pointerId); updateColorFromWheel(e); });
+  wheel.addEventListener('pointermove', (e) => { if (dragging) updateColorFromWheel(e); });
+  wheel.addEventListener('pointerup', () => { dragging = false; });
+  wheel.addEventListener('pointercancel', () => { dragging = false; });
+  wheel.addEventListener('keydown', (e) => {
+    const step = e.shiftKey ? 0.1 : 0.025;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault(); wheelState.h = (wheelState.h + (e.key === 'ArrowRight' ? 3 : -3) + 360) % 360;
+    } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault(); wheelState.s = Math.max(0, Math.min(1, wheelState.s + (e.key === 'ArrowUp' ? step : -step)));
+    } else return;
+    selectedNewColor = rgbToHex(hsvToRgb(wheelState.h, wheelState.s, wheelState.v));
+    drawColorWheel(); $('colorHexValue').textContent = selectedNewColor; scheduleColorPreview();
+  });
+  $('colorBrightness').addEventListener('input', (e) => {
+    wheelState.v = Math.max(0, Math.min(1, Number(e.target.value) / 100));
+    selectedNewColor = rgbToHex(hsvToRgb(wheelState.h, wheelState.s, wheelState.v));
+    drawColorWheel(); $('colorHexValue').textContent = selectedNewColor; scheduleColorPreview();
+  });
+  window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('colorModal').hidden) closeColorModal(true); });
+  setNewColor(selectedNewColor);
+  updateColorEditBadge();
 }
 
 // Keep AI vision payloads under the Worker/D1 request budget, even for unusually detailed packs.
@@ -538,11 +923,14 @@ $('go').onclick = async () => {
   const f = $('pack').files[0];
   const settings = { brand: val('brand'), logoText: val('logoText'), soldText: val('soldText'), font: val('font'), remove: val('remove'), brandScale: +val('brandScale') || 100, logoScale: +val('logoScale') || 100, soldScale: +val('soldScale') || 100, italic: $('italic').checked, logoInvert: $('logoInvert').checked, dedupe: $('dedupe').checked, notes: val('notes') };
   const logoFile = $('logoFile').files[0] || null, fontFile = $('fontFile').files[0] || null;
+  const colorEdits = cloneColorEdits(committedColorEdits);
+  const hasTextChanges = !!(settings.brand.trim() || settings.logoText.trim() || logoFile || settings.soldText.trim() || settings.notes.trim());
+  const colorOnly = hasColorEdits(colorEdits) && !hasTextChanges;
   const msg = (t) => { $('msg').textContent = t; };
   if (busyCreating) return;
   if (curStatus() !== 'active') return msg(BANNER[curStatus()] || 'اجازه‌ی استفاده نداری');
   if (!f) return msg('اول فایل zip را انتخاب کن');
-  if (!settings.brand && !settings.logoText && !logoFile && !settings.soldText) return msg('حداقل یکی از اسم، لوگو یا متن فروخته‌شد را پر کن');
+  if (!hasTextChanges && !hasColorEdits(colorEdits)) return msg('حداقل یک تغییر در نام، لوگو، متن یا رنگ انجام بده');
   if (f.size > MAX_ZIP) return msg(`حجم zip بیش از ${MAX_ZIP_FA} است`);
   if (settings.font === 'custom' && !fontFile) return msg('برای فونت دلخواه، فایل فونت را انتخاب کن');
   if (logoFile && (logoFile.size > MAX_ASSET_BYTES || !['image/png','image/jpeg','image/webp'].includes(logoFile.type) && !/\.(png|jpe?g|webp)$/i.test(logoFile.name))) return msg('تصویر لوگو باید PNG، JPG یا WebP و حداکثر ۱۰ مگابایت باشد');
@@ -555,9 +943,16 @@ $('go').onclick = async () => {
     msg('در حال خواندن پک…');
     const buf = await f.arrayBuffer();
     const entries = await readPack(buf);
-    msg('در حال تحلیل ساختار…');
-    const { cands, images: rawImages, frameImages } = await analyse(entries);
-    if (!cands.length) throw new Error('در این پک متن یا لوگوی قابل‌تشخیص پیدا نشد');
+    let cands = [], rawImages = [], frameImages = 0;
+    if (colorOnly) {
+      // Pure color jobs need no model call: the local Lottie color pipeline performs the full edit.
+      msg('تغییر رنگ آماده است؛ بدون مصرف درخواست هوش مصنوعی ثبت می‌شود…');
+    } else {
+      msg('در حال تحلیل ساختار…');
+      const analysed = await analyse(entries);
+      cands = analysed.cands; rawImages = analysed.images; frameImages = analysed.frameImages;
+      if (!cands.length) throw new Error('در این پک متن یا لوگوی قابل‌تشخیص پیدا نشد');
+    }
     // In client-heavy mode, keep the full ZIP/Lottie work local and send AI only
     // the small candidate previews it must classify. Legacy mode keeps all frame previews.
     let aiCandidates = cands, aiImages = rawImages, aiFrameImages = frameImages;
@@ -573,18 +968,18 @@ $('go').onclick = async () => {
       aiFrameImages = 0;
     }
     const images = await shrinkAiImages(aiImages);
-    msg('ارسال تحلیل سبک برای هوش مصنوعی…');
+    msg(colorOnly ? 'در حال ثبت کار تغییر رنگ…' : 'ارسال تحلیل سبک برای هوش مصنوعی…');
     let jid = crypto.randomUUID().replace(/-/g, '').toLowerCase();
     const requestedJid = jid;
     stagedId = jid;
     const localCreatedAt = Math.floor(nowSec());
-    const localJob = { id: jid, name: f.name, created: Date.now(), created_at: localCreatedAt, status: 'queued', settings, built: false };
+    const localJob = { id: jid, name: f.name, created: Date.now(), created_at: localCreatedAt, status: 'queued', settings, color_edits: colorEdits, built: false };
     // Persist browser-only source files first. If storage is unavailable, no server reservation is created.
     await idb.set(jid + ':pack', buf);
     if (logoFile) await idb.set(jid + ':logo', logoFile);
     if (fontFile) await idb.set(jid + ':font', fontFile);
     await idb.set('meta:' + jid, { owner: me.username, owner_id: me.id, created_at: localCreatedAt, job: localJob });
-    const body = { id: requestedJid, request: { brand: settings.brand, logoText: settings.logoText, hasLogoImage: !!logoFile, soldText: settings.soldText, notes: settings.notes },
+    const body = { id: requestedJid, request: { brand: settings.brand, logoText: settings.logoText, hasLogoImage: !!logoFile, soldText: settings.soldText, notes: settings.notes, color_only: colorOnly },
       summary: { frameImages: aiFrameImages, candidates: aiCandidates.map((c) => ({ sig: c.sig, files: c.files, shapes: c.shapes, w: c.w, h: c.h, fill: c.fill, img: c.img })) }, images };
     let r;
     try { r = await api('/api/jobs', { method: 'POST', body: JSON.stringify(body) }); }
@@ -726,12 +1121,15 @@ async function buildJob(j) {
     const buf = await idb.get(storageId + ':pack');
     if (!buf) throw new Error('فایل اصلی پک در این مرورگر پیدا نشد؛ با همان مرورگر و دستگاه برگرد');
     const entries = await readPack(buf);
+    const colorReplacementCount = applyColorEditsToEntries(entries, j.color_edits || {});
+    if (hasColorEdits(j.color_edits) && !colorReplacementCount) throw new Error('رنگ‌های انتخاب‌شده با رنگ‌های اصلی این فایل مطابقت ندارند؛ دوباره صفحه تغییر رنگ را باز کن');
     const logoFile = await idb.get(storageId + ':logo'), fontFile = await idb.get(storageId + ':font');
     const { blob, report, files, fixedTiles } = await build({
       entries, plan: j.plan, settings: j.settings, logoFile, fontFile,
       onProgress: (t) => { ui.set(j.id, { building: true, tried: true, text: t }); }
     });
     if (!(blob instanceof Blob) || !blob.size) throw new Error('فایل ZIP خروجی خالی ساخته شد');
+    if (colorReplacementCount) report.unshift({ name: 'تغییر رنگ', changed: colorReplacementCount, skipped: '' });
     if (fixedTiles?.length) report.unshift({ name: 'اصلاح خودکار', skipped: 'جابه‌جایی تکه‌ها اصلاح شد: ' + fixedTiles.map((n) => n.split('/').pop()).join(', ') });
 
     // Save ZIP before optional preview rendering, so a preview error cannot destroy the result.

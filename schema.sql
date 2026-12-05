@@ -7,3 +7,6 @@ CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, username TEXT NOT NULL UN
 CREATE INDEX IF NOT EXISTS idx_jobs_user ON jobs(user_id, counted, status);
 
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at);
+
+CREATE TABLE IF NOT EXISTS user_colors (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', hex TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(user_id, hex));
+CREATE INDEX IF NOT EXISTS idx_user_colors_user ON user_colors(user_id, created_at DESC);

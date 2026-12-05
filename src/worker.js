@@ -78,7 +78,7 @@ async function makeSession(env) {
 async function isAdmin(req, env) {
   if (!env.ADMIN_PASSWORD) return false;
   const [exp, sig] = getCookie(req, ADM_COOKIE).split('.');
-  if (!exp || !sig || Number(exp) < now()) return false;
+  if (!/^\d{10}$/.test(exp) || !sig || !Number.isSafeInteger(Number(exp)) || Number(exp) < now()) return false;
   return safeEq(sig, await adminSig(env, exp));
 }
 function secretProblem(env) {
@@ -232,15 +232,23 @@ async function runJob(env, id) {
     request = JSON.parse(job.request || '{}');
     summary = JSON.parse(job.summary || '{}');
     images = JSON.parse(job.images || '[]');
-    if (!Array.isArray(summary.candidates) || !summary.candidates.length || !Array.isArray(images)) throw new Error('job payload invalid');
+    if (!Array.isArray(summary.candidates) || !Array.isArray(images) ||
+        (request.color_only === true ? (summary.candidates.length !== 0 || images.length !== 0) : (!summary.candidates.length || !images.length))) throw new Error('job payload invalid');
     sigs = new Set(summary.candidates.map((c) => String(c.sig)));
-    if (!sigs.size || sigs.size !== summary.candidates.length) throw new Error('candidate signatures invalid');
+    if (request.color_only !== true && (!sigs.size || sigs.size !== summary.candidates.length)) throw new Error('candidate signatures invalid');
     cand = summary.candidates.map((c) => ({ id: c.sig, files: c.files, shapes: c.shapes, size: `${c.w}x${c.h}`, fill: c.fill, imageIndex: c.img }));
     text = `User request: ${JSON.stringify({ newBrandName: request.brand || '', newLogoText: request.logoText || '', hasNewLogoImage: !!request.hasLogoImage, newSoldText: request.soldText || '', notes: request.notes || '' })}\n\nCandidates (image number refers to the order of attached pictures; the first ${summary.frameImages || 0} pictures are animation frames, then one picture per candidate in list order):\n${JSON.stringify(cand)}`;
   } catch (e) {
     await env.DB.prepare("UPDATE jobs SET status='failed', progress='invalid job data', error='اطلاعات ذخیره‌شده این کار معتبر نیست', updated_at=? WHERE id=? AND status='analyzing'")
       .bind(now(), id).run();
     console.error('invalid job payload', id, String(e?.message || e));
+    return;
+  }
+  if (request.color_only === true) {
+    const t = now();
+    const plan = { roles: [], notes: 'Color-only job: all color replacements are applied locally in the browser.', model: 'local-color-pipeline' };
+    await env.DB.prepare("UPDATE jobs SET status='plan_ready', plan=?, progress='color plan ready', error=NULL, images=NULL, updated_at=? WHERE id=? AND counted=0 AND status='analyzing'")
+      .bind(JSON.stringify(plan), t, id).run();
     return;
   }
   let lastErr;
@@ -275,6 +283,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS rl (k TEXT PRIMARY KEY, n INTEGER NOT NULL, reset_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)`,
   `CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, pass_hash TEXT NOT NULL, note TEXT DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, duration_sec INTEGER NOT NULL DEFAULT 2592000, expires_at INTEGER NOT NULL, pack_limit INTEGER NOT NULL DEFAULT 10, packs_used INTEGER NOT NULL DEFAULT 0, last_login INTEGER NOT NULL DEFAULT 0, last_used INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS user_colors (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', hex TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(user_id, hex))`,
 ];
 let schemaP = null;
 async function tableColumns(env, table) {
@@ -346,6 +355,7 @@ function ensureSchema(env) {
     await env.DB.batch([
       env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_jobs_user ON jobs(user_id, counted, status)'),
       env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at)'),
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_user_colors_user ON user_colors(user_id, created_at DESC)'),
     ]);
   })().catch((e) => { schemaP = null; throw e; }));
 }
@@ -362,7 +372,7 @@ const setCookie = (name, val, maxAge) => `${name}=${encodeURIComponent(val)}; Pa
 // PBKDF2-SHA256 with a per-user salt, peppered with ENC_KEY. Iterations are kept moderate on purpose:
 // the free plan allows only ~10ms CPU per request and login is the only place this runs.
 // Stored as p1$<iterations>$<salt>$<hash> so the cost can be raised later without breaking old hashes.
-const PBKDF2_ITER = 10000;
+const PBKDF2_ITER = 50000;
 const DUMMY_SALT = 'AAAAAAAAAAAAAAAAAAAAAA==';
 async function hashPassword(env, password, saltB64, iter = PBKDF2_ITER) {
   const salt = saltB64 ? unb64(saltB64) : crypto.getRandomValues(new Uint8Array(16));
@@ -389,9 +399,9 @@ async function makeUserSession(env, u) {
 async function getUser(req, env) {
   const tok = getCookie(req, USR_COOKIE);
   const [id, exp, sig] = tok.split('.');
-  if (!id || !exp || !sig || Number(exp) < now() || !/^[a-f0-9]{32}$/.test(id)) return null;
+  if (!id || !/^\d{10}$/.test(exp) || !sig || !Number.isSafeInteger(Number(exp)) || Number(exp) < now() || !/^[a-f0-9]{32}$/.test(id)) return null;
   const u = await env.DB.prepare('SELECT * FROM users WHERE id=?').bind(id).first();
-  if (!u || !u.enabled) return null;
+  if (!u || !u.enabled || Number(u.expires_at) <= now()) return null;
   if (!safeEq(sig, await hmac(env, `u|${u.id}|${exp}|${u.pass_hash.slice(-12)}`))) return null;
   return u;
 }
@@ -430,7 +440,16 @@ const okBase = (v) => {
   if (!v) return true;
   try {
     const u = new URL(String(v));
-    return u.protocol === 'https:' && !!u.hostname && !u.username && !u.password && !u.search && !u.hash && String(v).length <= 200;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    // Custom provider URLs are an admin feature, but never allow obvious local,
+    // private-network, metadata, or non-public IP-literal destinations.
+    const ipLiteral = host.includes(':') || /^(?:\d{1,3}\.){3}\d{1,3}$/.test(host);
+    const blockedHost = !host.includes('.') || host === 'localhost' ||
+      /\.(?:localhost|local|internal|test|invalid|example|onion)$/.test(host) ||
+      ['metadata.google.internal', 'metadata', 'instance-data'].includes(host);
+    return u.protocol === 'https:' && !!host && !ipLiteral && !blockedHost &&
+      !u.username && !u.password && !u.search && !u.hash &&
+      (!u.port || u.port === '443') && String(v).length <= 200;
   } catch { return false; }
 };
 function isTelegramLink(value) {
@@ -493,8 +512,11 @@ async function handle(req, env) {
   // CSRF defence in depth (cookies are already SameSite=Strict + __Host-)
   if (!['GET', 'HEAD', 'OPTIONS'].includes(m)) {
     const site = req.headers.get('sec-fetch-site'), origin = req.headers.get('origin');
+    // All state-changing browser/API requests must prove same-origin. SameSite cookies
+    // remain defense-in-depth, not the only CSRF control.
     let bad = !!site && !['same-origin', 'none'].includes(site);
-    if (!bad && origin) { try { bad = new URL(origin).host !== url.host; } catch { bad = true; } }
+    if (!origin) bad = true;
+    else { try { bad ||= new URL(origin).origin !== url.origin; } catch { bad = true; } }
     if (bad) return json({ error: 'forbidden' }, 403);
   }
   const gated = GATED.some((re) => re.test(path));
@@ -532,6 +554,7 @@ async function handle(req, env) {
     if (!good) return json({ error: 'نام کاربری یا رمز اشتباه است' }, 401);
     await rlRefund(env, kIp); await rlRefund(env, kName);
     if (!u.enabled) return json({ error: STATUS_MSG.disabled, code: 'disabled' }, 403);
+    if (Number(u.expires_at) <= now()) return json({ error: STATUS_MSG.expired, code: 'expired' }, 403);
     // Upgrade older valid hashes after successful login; existing p1$ hashes remain readable.
     const storedIterations = Number(String(u.pass_hash || '').split('$')[1] || 0);
     if (storedIterations > 0 && storedIterations < PBKDF2_ITER) {
@@ -549,6 +572,41 @@ async function handle(req, env) {
     return json({ user: userView(u, now(), await inProgressOf(env, u.id)), now: now(), local_processing_mode: (await getSetting(env, 'local_processing_mode', '0')) === '1', ...(await publicInfo(env)) });
   }
 
+  // ---- per-user saved colors (strictly scoped to the authenticated account) ----
+  if (path === '/api/me/colors' && m === 'GET') {
+    const u = await getUser(req, env);
+    if (!u) return AUTH_ERR();
+    const { results } = await env.DB.prepare('SELECT id,name,hex,created_at FROM user_colors WHERE user_id=? ORDER BY created_at DESC LIMIT 64').bind(u.id).all();
+    return json({ colors: results || [] });
+  }
+  if (path === '/api/me/colors' && m === 'POST') {
+    const u = await getUser(req, env);
+    if (!u) return AUTH_ERR();
+    if (!(await rateLimit(env, 'savecolor:' + u.id, 60, 3600))) return json({ error: 'تعداد ذخیره رنگ زیاد است؛ کمی بعد دوباره تلاش کن' }, 429);
+    const b = await readJson(req, 1500);
+    const hex = String(b.hex || '').trim().toUpperCase();
+    if (!/^#[0-9A-F]{6}$/.test(hex)) return json({ error: 'کد رنگ معتبر نیست؛ نمونه: #3366FF' }, 400);
+    const name = str(b.name, 32).trim() || hex;
+    const existing = await env.DB.prepare('SELECT id,name,hex,created_at FROM user_colors WHERE user_id=? AND hex=?').bind(u.id, hex).first();
+    if (existing) return json({ ok: true, color: existing, already_saved: true });
+    const id = uid(), created = now();
+    await env.DB.prepare(`INSERT OR IGNORE INTO user_colors (id,user_id,name,hex,created_at)
+      SELECT ?,?,?,?,? WHERE (SELECT COUNT(*) FROM user_colors WHERE user_id=?) < 64
+      AND EXISTS (SELECT 1 FROM users WHERE id=? AND enabled=1 AND expires_at>?)`)
+      .bind(id, u.id, name, hex, created, u.id, u.id, created).run();
+    const color = await env.DB.prepare('SELECT id,name,hex,created_at FROM user_colors WHERE user_id=? AND hex=?').bind(u.id, hex).first();
+    if (!color) return json({ error: 'حداکثر ۶۴ رنگ شخصی می‌توانی ذخیره کنی' }, 409);
+    return json({ ok: true, color });
+  }
+  const userColorMatch = /^\/api\/me\/colors\/([a-f0-9]{32})$/.exec(path);
+  if (userColorMatch && m === 'DELETE') {
+    const u = await getUser(req, env);
+    if (!u) return AUTH_ERR();
+    const del = await env.DB.prepare('DELETE FROM user_colors WHERE id=? AND user_id=?').bind(userColorMatch[1], u.id).run();
+    if (!del.meta?.changes) return json({ error: 'رنگ پیدا نشد' }, 404);
+    return json({ ok: true });
+  }
+
   // ---- jobs (login required) ----
   if (path === '/api/jobs' && m === 'POST') {
     const u = await getUser(req, env);
@@ -557,10 +615,14 @@ async function handle(req, env) {
     if (st !== 'active') return json({ error: STATUS_MSG[st] || 'اجازه‌ی استفاده نداری', code: st }, 403);
     if (!(await rateLimit(env, 'jobreq:' + u.id, 60, 3600))) return json({ error: 'تعداد درخواست زیاد است؛ کمی بعد امتحان کن' }, 429);
     const b = await readJson(req, 1_500_000);
+    const colorOnly = b?.request?.color_only === true;
     const rawCands = b?.summary?.candidates;
-    if (!Array.isArray(rawCands) || !rawCands.length || rawCands.length > 40) return json({ error: 'فهرست اجزای پک نامعتبر است' }, 400);
+    if (!Array.isArray(rawCands) || (colorOnly ? rawCands.length !== 0 : !rawCands.length) || rawCands.length > 40) return json({ error: 'فهرست اجزای پک نامعتبر است' }, 400);
     const rawImages = b.images;
-    if (!Array.isArray(rawImages) || !rawImages.length || rawImages.length > 48) return json({ error: 'تصاویر تحلیل پک نامعتبر است' }, 400);
+    if (!Array.isArray(rawImages) || (colorOnly ? rawImages.length !== 0 : !rawImages.length) || rawImages.length > 48) return json({ error: 'تصاویر تحلیل پک نامعتبر است' }, 400);
+    if (colorOnly && (str(b.request?.brand, 80).trim() || str(b.request?.logoText, 30).trim() || !!b.request?.hasLogoImage || str(b.request?.soldText, 80).trim() || str(b.request?.notes, 400).trim())) {
+      return json({ error: 'درخواست رنگ‌آمیزی مستقل معتبر نیست؛ برای تغییر متن از تحلیل کامل استفاده کن' }, 400);
+    }
     const imageRe = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
     if (rawImages.some((x) => typeof x !== 'string' || x.length > 500000 || !imageRe.test(x))) return json({ error: 'یکی از تصاویر تحلیل معتبر نیست' }, 400);
     const imageBytes = rawImages.reduce((n, x) => n + x.length, 0);
@@ -579,7 +641,7 @@ async function handle(req, env) {
     }
     const summary = { frameImages: clampInt(b.summary?.frameImages, 0, 12, 0), candidates: cands };
     const clientHeavyMode = (await getSetting(env, 'local_processing_mode', '0')) === '1';
-    const request = { brand: str(b.request?.brand, 80), logoText: str(b.request?.logoText, 30), hasLogoImage: !!b.request?.hasLogoImage, soldText: str(b.request?.soldText, 80), notes: str(b.request?.notes, 400), processing_mode: clientHeavyMode ? 'client_heavy' : 'legacy' };
+    const request = { brand: str(b.request?.brand, 80), logoText: str(b.request?.logoText, 30), hasLogoImage: !!b.request?.hasLogoImage, soldText: str(b.request?.soldText, 80), notes: str(b.request?.notes, 400), color_only: colorOnly, processing_mode: clientHeavyMode ? 'client_heavy' : 'legacy' };
     // A client-generated cryptographically random ID lets the browser persist the original files
     // before reserving quota; the server still validates ownership on every later operation.
     const requestedId = String(b.id ?? '').trim().toLowerCase();
@@ -797,7 +859,7 @@ async function handle(req, env) {
         const sets = [], vals = [];
         const set = (f, v) => { sets.push(f + '=?'); vals.push(v); };
         let password = null;
-        if (b.enabled !== undefined) set('enabled', b.enabled ? 1 : 0);
+        if (b.enabled !== undefined) { if (typeof b.enabled !== 'boolean') return json({ error: 'وضعیت حساب باید روشن یا خاموش باشد' }, 400); set('enabled', b.enabled ? 1 : 0); }
         if (b.pack_limit !== undefined) set('pack_limit', clampInt(b.pack_limit, 0, 100000, u.pack_limit));
         if (b.packs_used !== undefined) set('packs_used', clampInt(b.packs_used, 0, 1000000, u.packs_used));
         if (b.note !== undefined) set('note', str(b.note, 200));
@@ -814,7 +876,12 @@ async function handle(req, env) {
         return json({ ok: true, password, user: userView(fresh, now(), await inProgressOf(env, id)) });
       }
       if (m === 'DELETE') {
-        await env.DB.batch([env.DB.prepare('DELETE FROM jobs WHERE user_id=?').bind(id), env.DB.prepare('DELETE FROM users WHERE id=?').bind(id)]);
+        await env.DB.batch([
+          env.DB.prepare('DELETE FROM jobs WHERE user_id=?').bind(id),
+          env.DB.prepare('DELETE FROM user_colors WHERE user_id=?').bind(id),
+          env.DB.prepare('DELETE FROM rl WHERE k IN (?,?,?)').bind('job:' + id, 'savecolor:' + id, 'ulf:u:' + u.username),
+          env.DB.prepare('DELETE FROM users WHERE id=?').bind(id),
+        ]);
         return json({ ok: true });
       }
     }
@@ -827,12 +894,13 @@ async function handle(req, env) {
     if (path === '/api/admin/keys' && m === 'POST') {
       const b = await readJson(req, 5000);
       if (!ADAPTERS[b.provider]) return json({ error: 'provider must be anthropic|openai|gemini' }, 400);
-      if (!b.key || !b.model) return json({ error: 'key and model are required' }, 400);
-      if (String(b.key).length > 500) return json({ error: 'key too long' }, 400);
+      if (typeof b.key !== 'string' || !b.key.trim() || typeof b.model !== 'string' || !b.model.trim()) return json({ error: 'key and model are required' }, 400);
+      if (b.key.length > 500) return json({ error: 'key too long' }, 400);
+      if (b.priority !== undefined && (!Number.isInteger(Number(b.priority)) || Number(b.priority) < 1 || Number(b.priority) > 1000)) return json({ error: 'اولویت باید عددی بین ۱ تا ۱۰۰۰ باشد' }, 400);
       if (!okBase(b.base_url)) return json({ error: 'آدرس پایه باید با https:// شروع شود' }, 400);
       const id = uid();
       await env.DB.prepare('INSERT INTO keys (id,label,provider,model,base_url,key_enc,key_tail,priority,enabled,created_at) VALUES (?,?,?,?,?,?,?,?,1,?)')
-        .bind(id, str(b.label || b.provider, 60), b.provider, str(b.model, 100), str(b.base_url, 200), await encrypt(env, String(b.key)), String(b.key).slice(-4), Number(b.priority) || 10, now()).run();
+        .bind(id, str(b.label || b.provider, 60), b.provider, str(b.model, 100), str(b.base_url, 200), await encrypt(env, String(b.key)), String(b.key).slice(-4), (b.priority === undefined ? 10 : Number(b.priority)), now()).run();
       return json({ id });
     }
     mm = /^\/api\/admin\/keys\/([a-f0-9]{32})(\/test)?$/.exec(path);
@@ -853,14 +921,19 @@ async function handle(req, env) {
       }
       if (m === 'PUT') {
         const b = await readJson(req, 5000);
-        if (b.base_url !== undefined && !okBase(b.base_url)) return json({ error: 'آدرس پایه باید با https:// شروع شود' }, 400);
-        if (b.key && String(b.key).length > 500) return json({ error: 'key too long' }, 400);
+        if (b.base_url !== undefined && !okBase(b.base_url)) return json({ error: 'آدرس پایه باید یک نشانی HTTPS عمومی و معتبر باشد' }, 400);
+        if (b.key !== undefined && typeof b.key !== 'string') return json({ error: 'کلید API باید متن باشد' }, 400);
+        if (typeof b.key === 'string' && b.key.length > 500) return json({ error: 'key too long' }, 400);
+        if (typeof b.key === 'string' && b.key !== '' && !b.key.trim()) return json({ error: 'کلید API نمی‌تواند فقط فاصله باشد' }, 400);
+        if (b.enabled !== undefined && typeof b.enabled !== 'boolean') return json({ error: 'وضعیت کلید باید روشن یا خاموش باشد' }, 400);
+        if (b.priority !== undefined && (!Number.isInteger(Number(b.priority)) || Number(b.priority) < 1 || Number(b.priority) > 1000)) return json({ error: 'اولویت باید عددی بین ۱ تا ۱۰۰۰ باشد' }, 400);
+        if (b.model !== undefined && (typeof b.model !== 'string' || !b.model.trim() || b.model.length > 100)) return json({ error: 'نام مدل معتبر نیست' }, 400);
         const sets = [], vals = [];
-        for (const [f, v] of [['label', b.label], ['model', b.model], ['base_url', b.base_url], ['priority', b.priority], ['enabled', b.enabled === undefined ? undefined : (b.enabled ? 1 : 0)]]) {
+        for (const [f, v] of [['label', b.label], ['model', b.model], ['base_url', b.base_url], ['priority', b.priority === undefined ? undefined : Number(b.priority)], ['enabled', b.enabled === undefined ? undefined : (b.enabled ? 1 : 0)]]) {
           if (v !== undefined) { sets.push(f + '=?'); vals.push(typeof v === 'number' ? v : str(v, 200)); }
         }
-        if (b.key) { sets.push('key_enc=?', 'key_tail=?', 'cooldown_until=0', 'fails_in_row=0'); vals.push(await encrypt(env, String(b.key)), String(b.key).slice(-4)); }
-        if (sets.length) await env.DB.prepare(`UPDATE keys SET ${sets.join(',')} WHERE id=?`).bind(...vals, id).run();
+        if (typeof b.key === 'string' && b.key.trim()) { const key = b.key.trim(); sets.push('key_enc=?', 'key_tail=?', 'cooldown_until=0', 'fails_in_row=0'); vals.push(await encrypt(env, key), key.slice(-4)); }
+        if (sets.length) { const updated = await env.DB.prepare(`UPDATE keys SET ${sets.join(',')} WHERE id=?`).bind(...vals, id).run(); if (!updated.meta?.changes) return json({ error: 'not found' }, 404); }
         return json({ ok: true });
       }
       if (m === 'DELETE') { await env.DB.prepare('DELETE FROM keys WHERE id=?').bind(id).run(); return json({ ok: true }); }
@@ -875,6 +948,7 @@ const SEC_HEADERS = {
   'cross-origin-resource-policy': 'same-origin', 'cross-origin-opener-policy': 'same-origin',
   'permissions-policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
   'strict-transport-security': 'max-age=31536000',
+  'content-security-policy': "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
 };
 export default {
   async fetch(req, env) {
@@ -917,3 +991,6 @@ export default {
     await env.DB.prepare('DELETE FROM rl WHERE reset_at<?').bind(t).run();
   },
 };
+
+// Exported only for the local Node test suite; it does not add a public HTTP route.
+export { okBase };

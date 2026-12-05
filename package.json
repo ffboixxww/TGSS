@@ -1,4 +1,22 @@
-{"name":"emoji-rebrander","version":"1.0.0","private":true,"type":"module",
- "scripts":{"dev":"wrangler dev","deploy":"wrangler deploy","db:init":"wrangler d1 execute emoji-db --remote --file=schema.sql","db:init:local":"wrangler d1 execute emoji-db --local --file=schema.sql"},
- "devDependencies":{"wrangler":"^4"},
- "dependencies":{"esm-potrace-wasm":"0.5.1","jszip":"3.10.1","lottie-web":"5.13.0","pako":"2.1.0"}}
+{
+  "name": "emoji-rebrander",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:init": "wrangler d1 execute emoji-db --remote --file=schema.sql",
+    "db:init:local": "wrangler d1 execute emoji-db --local --file=schema.sql",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "wrangler": "^4"
+  },
+  "dependencies": {
+    "esm-potrace-wasm": "0.5.1",
+    "jszip": "3.10.1",
+    "lottie-web": "5.13.0",
+    "pako": "2.1.0"
+  }
+}
