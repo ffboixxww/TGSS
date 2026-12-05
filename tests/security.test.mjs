@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { okBase } from '../src/worker.js';
+import { okBase, isTelegramBotTokenFormat } from '../src/worker.js';
 
 test('allows HTTPS public provider endpoints', () => {
   assert.equal(okBase('https://api.openai.com/v1'), true);
@@ -23,4 +23,12 @@ test('blocks local, private, metadata and IP-literal endpoints', () => {
     'https://api.example.com/path?token=x',
     'https://api.example.com:8443/v1',
   ]) assert.equal(okBase(value), false, value);
+});
+
+test('accepts valid Telegram bot token shapes and rejects malformed values', () => {
+  assert.equal(isTelegramBotTokenFormat('123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ_123456'), true);
+  assert.equal(isTelegramBotTokenFormat('12345:abcdefghijklmnopqrs'), false);
+  assert.equal(isTelegramBotTokenFormat('abcde:ABCDEFGHIJKLMNOPQRSTUVWXYZ_123456'), false);
+  assert.equal(isTelegramBotTokenFormat('\\\\d12345:ABCDEFGHIJKLMNOPQRSTUVWXYZ_123456'), false);
+  assert.equal(isTelegramBotTokenFormat(''), false);
 });

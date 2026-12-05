@@ -445,7 +445,7 @@ async function publicInfo(env) {
   if (encryptedBotToken) {
     try {
       const token = await decrypt(env, encryptedBotToken);
-      tokenUsable = /^\\d{5,}:[A-Za-z0-9_-]{20,}$/.test(token);
+      tokenUsable = isTelegramBotTokenFormat(token);
     } catch { tokenUsable = false; }
   }
   const telegram_pack_bot = tokenUsable && /^[A-Za-z0-9_]{5,32}$/.test(packBot) ? packBot : '';
@@ -508,6 +508,9 @@ const str = (v, n) => String(v ?? '').slice(0, n);
 const GATED = [/^\/app\.js$/, /^\/lib\//, /^\/vendor\//];
 
 // ---------- Telegram custom-emoji packer ----------
+function isTelegramBotTokenFormat(token) {
+  return /^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(String(token || ''));
+}
 async function tgPackCall(env, token, method, body) {
   let response, raw;
   try {
@@ -1020,7 +1023,7 @@ async function handle(req, env) {
         } else {
           try {
             const token = await decrypt(env, await getSetting(env, 'telegram_pack_bot_token_enc', ''));
-            if (!/^\\d{5,}:[A-Za-z0-9_-]{20,}$/.test(token)) throw new Error('invalid token format');
+            if (!isTelegramBotTokenFormat(token)) throw new Error('invalid token format');
             const info = await tgPackCall(env, token, 'getMe');
             if (!info?.is_bot || !/^[A-Za-z0-9_]{5,32}$/.test(info.username || '')) {
               telegramPackBotStatus = 'token_invalid';
@@ -1286,4 +1289,4 @@ export default {
 };
 
 // Exported only for the local Node test suite; it does not add a public HTTP route.
-export { okBase };
+export { okBase, isTelegramBotTokenFormat };
