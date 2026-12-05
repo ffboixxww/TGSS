@@ -437,8 +437,24 @@ async function publicInfo(env) {
     const u = new URL(rawTraining);
     if (u.protocol === 'https:' && u.hostname && !u.username && !u.password) training_url = u.href;
   } catch {}
-  const packBot = String(await getSetting(env, 'telegram_pack_bot_username', '')).trim();
-  const telegram_pack_bot = /^[A-Za-z0-9_]{5,32}$/.test(packBot) ? packBot : '';
+  // Self-heal older/partially-saved bot settings. The encrypted token is the
+  // source of truth; a missing username must not make a configured bot appear absent.
+  let packBot = String(await getSetting(env, 'telegram_pack_bot_username', '')).trim();
+  const encryptedBotToken = String(await getSetting(env, 'telegram_pack_bot_token_enc', '')).trim();
+  if (encryptedBotToken && !/^[A-Za-z0-9_]{5,32}$/.test(packBot)) {
+    try {
+      const token = await decrypt(env, encryptedBotToken);
+      const info = await tgPackCall(env, token, 'getMe');
+      if (info?.is_bot && /^[A-Za-z0-9_]{5,32}$/.test(info.username || '')) {
+        packBot = info.username;
+        await env.DB.prepare("INSERT OR REPLACE INTO settings (k,v) VALUES ('telegram_pack_bot_username',?)").bind(packBot).run();
+      }
+    } catch (e) {
+      // Do not expose token/decryption details through the public endpoint.
+      console.warn('Telegram pack bot settings need admin attention:', String(e?.message || e));
+    }
+  }
+  const telegram_pack_bot = encryptedBotToken && /^[A-Za-z0-9_]{5,32}$/.test(packBot) ? packBot : '';
   return { telegram_id: id, telegram_link: link, training_url, telegram_pack_bot,
     telegram_pack_bot_link: telegram_pack_bot ? `https://t.me/${telegram_pack_bot}?start=pack` : '' };
 }
@@ -762,9 +778,13 @@ async function handle(req, env) {
       if (!(await rateLimit(env, 'tgpack:upload:' + u.id, 300, 3600))) return json({ error: 'تعداد آپلودها بیش از حد مجاز است.' }, 429);
       const idx = Number(new URL(req.url).searchParams.get('idx'));
       const name = str(new URL(req.url).searchParams.get('name'), 180).split(/[\\/]/).pop().replace(/[\\u0000-\\u001f]/g, '').trim();
-      const size = Number(req.headers.get('content-length') || 0);
+      // Content-Length is not guaranteed to be exposed for browser Fetch uploads.
+      // Validate the actual streamed body size instead of rejecting a valid body as size=0.
+      const declaredSize = req.headers.get('content-length');
+      if (declaredSize !== null && (!/^\d+$/.test(declaredSize) || Number(declaredSize) > 65536)) {
+        return json({ error: 'هر فایل TGS باید حداکثر ۶۴ کیلوبایت باشد.' }, 413);
+      }
       if (!Number.isInteger(idx) || idx < 0 || idx >= 200 || !/\.tgs$/i.test(name)) return json({ error: 'نام یا شماره فایل معتبر نیست.' }, 400);
-      if (size < 2 || size > 65536) return json({ error: 'هر فایل TGS باید حداکثر ۶۴ کیلوبایت باشد.' }, 413);
       const bytes = await req.arrayBuffer();
       if (bytes.byteLength < 2 || bytes.byteLength > 65536) return json({ error: 'حجم فایل TGS معتبر نیست.' }, 413);
       const u8 = new Uint8Array(bytes);
@@ -997,7 +1017,7 @@ async function handle(req, env) {
     // -- settings --
     if (path === '/api/admin/settings' && m === 'GET') {
       const pi = await publicInfo(env);
-      return json({ max_jobs_per_day: Number(await getSetting(env, 'max_jobs_per_day', '200')), telegram_id: await getSetting(env, 'telegram_id', ''), telegram_link: await getSetting(env, 'telegram_link', ''), training_url: pi.training_url, effective_link: pi.telegram_link, local_processing_mode: (await getSetting(env, 'local_processing_mode', '0')) === '1', telegram_pack_bot_username: await getSetting(env, 'telegram_pack_bot_username', ''), telegram_pack_bot_configured: !!(await getSetting(env, 'telegram_pack_bot_token_enc', '')) });
+      return json({ max_jobs_per_day: Number(await getSetting(env, 'max_jobs_per_day', '200')), telegram_id: await getSetting(env, 'telegram_id', ''), telegram_link: await getSetting(env, 'telegram_link', ''), training_url: pi.training_url, effective_link: pi.telegram_link, local_processing_mode: (await getSetting(env, 'local_processing_mode', '0')) === '1', telegram_pack_bot_username: pi.telegram_pack_bot || '', telegram_pack_bot_configured: !!pi.telegram_pack_bot });
     }
     if (path === '/api/admin/settings' && m === 'POST') {
       const b = await readJson(req, 3000);
@@ -1007,12 +1027,20 @@ async function handle(req, env) {
       if (b.telegram_pack_bot_token !== undefined) {
         const botToken = str(b.telegram_pack_bot_token, 200).trim().replace(/^bot(?=\d)/i, '');
         if (!/^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(botToken)) return json({ error: 'فرمت توکن ربات معتبر نیست.' }, 400);
+        if (!env.ENC_KEY) return json({ error: 'Secret با نام ENC_KEY در تنظیمات Worker ثبت نشده است؛ ابتدا آن را تنظیم کن.' }, 503);
         let botInfo;
         try { botInfo = await tgPackCall(env, botToken, 'getMe'); }
-        catch { return json({ error: 'توکن معتبر نیست یا تلگرام در دسترس نیست؛ توکن را بررسی کن.' }, 400); }
+        catch (e) { return json({ error: 'اعتبارسنجی توکن ناموفق بود؛ اتصال تلگرام و توکن را بررسی کن.' }, 400); }
         if (!botInfo?.is_bot || !/^[A-Za-z0-9_]{5,32}$/.test(botInfo.username || '')) return json({ error: 'این توکن متعلق به ربات معتبر نیست.' }, 400);
-        stmts.push(put('telegram_pack_bot_token_enc', await encrypt(env, botToken)));
-        stmts.push(put('telegram_pack_bot_username', botInfo.username));
+        try {
+          const encrypted = await encrypt(env, botToken);
+          // Verify the encryption round-trip before persisting anything.
+          if ((await decrypt(env, encrypted)) !== botToken) throw new Error('encryption verification failed');
+          stmts.push(put('telegram_pack_bot_token_enc', encrypted));
+          stmts.push(put('telegram_pack_bot_username', botInfo.username));
+        } catch {
+          return json({ error: 'رمزگذاری توکن انجام نشد؛ مقدار ENC_KEY را در Cloudflare بررسی کن.' }, 503);
+        }
       }
       if (b.telegram_id !== undefined) {
         let id = str(b.telegram_id, 64).trim();
@@ -1041,7 +1069,11 @@ async function handle(req, env) {
         stmts.push(put('training_url', training));
       }
       if (stmts.length) await env.DB.batch(stmts);
-      return json({ ok: true, ...(await publicInfo(env)), local_processing_mode: (await getSetting(env, 'local_processing_mode', '0')) === '1' });
+      const savedPublicInfo = await publicInfo(env);
+      if (b.telegram_pack_bot_token !== undefined && !savedPublicInfo.telegram_pack_bot) {
+        return json({ error: 'توکن اعتبارسنجی شد اما تنظیمات ربات در دیتابیس تأیید نشد؛ دوباره ذخیره کن.' }, 500);
+      }
+      return json({ ok: true, ...savedPublicInfo, local_processing_mode: (await getSetting(env, 'local_processing_mode', '0')) === '1' });
     }
 
     // -- users --
