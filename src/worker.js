@@ -507,7 +507,7 @@ function isTelegramBotTokenFormat(token) {
   return /^[0-9]{5,}:[A-Za-z0-9_-]{20,}$/.test(String(token ?? '').trim());
 }
 // Identifies the code that is really deployed (shown in the admin panel and GET /api/admin/settings).
-const BUILD_ID = 'tgpack-2026-12-06.2';
+const BUILD_ID = 'tgpack-2026-12-06.3';
 const BOT_USERNAME_RE = /^[A-Za-z0-9_]{5,32}$/;
 // Single source of truth for "is the pack bot configured?". Offline only (no Telegram call):
 // encrypted token row exists, ENC_KEY decrypts it, the token format is valid, username is valid.
@@ -598,10 +598,14 @@ async function processTelegramPack(env, id) {
       if (e.retryAfter || e.network) {
         await env.DB.prepare("UPDATE tg_pack_jobs SET status='queued',progress=?,updated_at=? WHERE id=?")
           .bind('ارتباط با تلگرام موقتاً قطع شد؛ تلاش مجدد انجام می‌شود.', now(), id).run();
+        if (e.retryAfter) { await env.QUEUE.send({ kind: 'tgpack', id }, { delaySeconds: Math.min(Math.max(e.retryAfter + 1, 2), 600) }); return; }
         throw e;
       }
       // getStickerSet is expected to fail before the first sticker creates the set.
-      if (Number(job.done) > 0) throw e;
+      if (Number(job.done) > 0) {
+        await env.DB.prepare("UPDATE tg_pack_jobs SET status='queued',updated_at=? WHERE id=?").bind(now(), id).run();
+        throw e;
+      }
     }
   }
 
@@ -609,9 +613,12 @@ async function processTelegramPack(env, id) {
     if (existingCount > Number(job.inflight_count || 0)) {
       await env.DB.prepare("UPDATE tg_pack_files SET status='done',data=NULL,error='' WHERE pack_id=? AND idx=?")
         .bind(id, Number(job.inflight_idx)).run();
-      await env.DB.prepare("UPDATE tg_pack_jobs SET done=done+1,inflight_idx=NULL,inflight_count=NULL,progress=?,updated_at=? WHERE id=?")
-        .bind(`آپلود ${Number(job.done)+1} از ${job.total}`, now(), id).run();
-      await env.QUEUE.send({ kind: 'tgpack', id });
+      const recoveredDone = Number(job.done) + 1;
+      const recoveredFinal = recoveredDone >= Number(job.total);
+      await env.DB.prepare("UPDATE tg_pack_jobs SET done=?,inflight_idx=NULL,inflight_count=NULL,status=?,progress=?,updated_at=? WHERE id=?")
+        .bind(recoveredDone, recoveredFinal ? 'done' : 'queued', recoveredFinal ? 'تمام فایل‌ها در پک تلگرام قرار گرفتند' : `آپلود ${recoveredDone} از ${job.total}`, now(), id).run();
+      if (recoveredFinal) { await env.DB.prepare('UPDATE tg_pack_files SET data=NULL WHERE pack_id=?').bind(id).run(); await notifyPackDone(env, token, job); }
+      else await env.QUEUE.send({ kind: 'tgpack', id });
       return;
     }
     await env.DB.prepare("UPDATE tg_pack_jobs SET inflight_idx=NULL,inflight_count=NULL WHERE id=?").bind(id).run();
@@ -646,6 +653,7 @@ async function processTelegramPack(env, id) {
     if (e.network || e.retryAfter) {
       await env.DB.prepare("UPDATE tg_pack_jobs SET status='queued',progress=?,updated_at=? WHERE id=?")
         .bind('تلگرام موقتاً پاسخ نداد؛ تلاش مجدد انجام می‌شود.', now(), id).run();
+      if (e.retryAfter) { await env.QUEUE.send({ kind: 'tgpack', id }, { delaySeconds: Math.min(Math.max(e.retryAfter + 1, 2), 600) }); return; }
       throw e;
     }
     await env.DB.prepare("UPDATE tg_pack_files SET status='failed',error=? WHERE pack_id=? AND idx=?")
@@ -752,7 +760,7 @@ async function handle(req, env) {
     const u = await getUser(req, env);
     if (!u) return AUTH_ERR();
     if (userStatus(u, now()) !== 'active') return json({ error: STATUS_MSG[userStatus(u, now())] || 'حساب فعال نیست' }, 403);
-    if (!(await rateLimit(env, 'tgpack:create:' + u.id, 5, 3600))) return json({ error: 'تعداد درخواست ساخت پک زیاد است؛ کمی بعد دوباره تلاش کن.' }, 429);
+    if (!(await rateLimit(env, 'tgpack:create:' + u.id, 20, 3600))) return json({ error: 'تعداد درخواست ساخت پک زیاد است؛ کمی بعد دوباره تلاش کن.' }, 429);
     const botTokenEnc = await getSetting(env, 'telegram_pack_bot_token_enc', '');
     const botUsername = String(await getSetting(env, 'telegram_pack_bot_username', '')).trim();
     if (!botTokenEnc || !/^[A-Za-z0-9_]{5,32}$/.test(botUsername)) return json({ error: 'ربات پک‌ساز هنوز توسط مدیر تنظیم نشده است.' }, 503);
@@ -798,7 +806,7 @@ async function handle(req, env) {
     }
     if (action === 'files' && m === 'POST') {
       if (owned.status !== 'uploading') return json({ error: 'آپلود فایل‌ها بسته شده است.' }, 409);
-      if (!(await rateLimit(env, 'tgpack:upload:' + u.id, 300, 3600))) return json({ error: 'تعداد آپلودها بیش از حد مجاز است.' }, 429);
+      if (!(await rateLimit(env, 'tgpack:upload:' + u.id, 1200, 3600))) return json({ error: 'تعداد آپلودها بیش از حد مجاز است.' }, 429);
       const idx = Number(new URL(req.url).searchParams.get('idx'));
       const name = cleanUploadName(new URL(req.url).searchParams.get('name'));
       // Content-Length is not guaranteed to be exposed for browser Fetch uploads.
@@ -1282,7 +1290,7 @@ export default {
     await ensureSchema(env);
     for (const msg of batch.messages) {
       try { if (msg.body?.kind === 'tgpack') await processTelegramPack(env, msg.body.id); else await runJob(env, msg.body.id); msg.ack(); }
-      catch (e) { console.log('job error', e.message); msg.retry(); }
+      catch (e) { console.log('job error', e.message); if (msg.body?.kind === 'tgpack') msg.retry({ delaySeconds: 5 }); else msg.retry(); }
     }
   },
   async scheduled(_evt, env) {
