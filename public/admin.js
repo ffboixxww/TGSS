@@ -189,9 +189,17 @@ async function loadSettings() {
     enc_key_missing: 'Secret با نام ENC_KEY در تنظیمات Worker ثبت نشده است.',
     enc_key_mismatch: 'توکن ذخیره‌شده با ENC_KEY فعلی رمزگشایی نمی‌شود؛ ENC_KEY صحیح را تنظیم کن یا توکن ربات را دوباره ذخیره کن.',
     token_invalid: 'توکن ذخیره‌شده معتبر نیست یا دیگر متعلق به یک ربات فعال نیست؛ توکن را دوباره ثبت کن.',
+    token_format_invalid: 'توکن ذخیره‌شده قالب معتبر ندارد؛ توکن را دوباره از BotFather کپی و ذخیره کن.',
+    username_invalid: 'نام کاربری ربات ذخیره نشده یا نامعتبر است؛ توکن را دوباره ذخیره کن.',
+    telegram_network_error: 'ارتباط با تلگرام برقرار نشد؛ کمی بعد دوباره صفحه را تازه کن.',
+    telegram_401_token_revoked: 'تلگرام این توکن را رد کرد (منسوخ یا ابطال‌شده)؛ از BotFather توکن جدید بگیر و ذخیره کن.',
+    telegram_error: 'تلگرام خطا برگرداند؛ جزئیات را بررسی کن.',
     telegram_unreachable_or_token_invalid: 'اعتبارسنجی زنده تلگرام ناموفق بود؛ اتصال تلگرام و اعتبار توکن را بررسی کن.'
   };
-  $('packBotStatus').textContent = packBotMessages[r.telegram_pack_bot_status] || 'وضعیت ربات مشخص نیست؛ صفحه را تازه‌سازی کن.';
+  const det = r.telegram_pack_bot_detail;
+  $('packBotStatus').textContent = (packBotMessages[r.telegram_pack_bot_status] || 'وضعیت ربات مشخص نیست؛ نسخه‌ی کد روی Cloudflare قدیمی است یا صفحه را تازه‌سازی کن.')
+    + (det ? ` [${det.error_code || '-'}: ${det.description || ''}]` : '')
+    + ` — نسخه‌ی کد: ${r.build_id || 'قدیمی (BUILD_ID ندارد)'}`;
   $('s_localProcessingMode').checked = r.local_processing_mode === true;
   $('localModeMsg').textContent = r.local_processing_mode ? 'حالت پردازش محلی فعال است ✓' : 'حالت فعلی پروژه فعال است.';
 }
@@ -206,7 +214,7 @@ $('savePackBot').onclick = async () => {
   $('savePackBot').disabled = true; $('packBotMsg').textContent = 'در حال اعتبارسنجی…';
   try {
     const r = await api('settings', 'POST', { telegram_pack_bot_token: token });
-    $('packBotMsg').textContent = r.ok ? 'ربات با موفقیت ذخیره شد ✓' : (r.error || 'ذخیره ناموفق بود');
+    $('packBotMsg').textContent = r.ok ? 'ربات با موفقیت ذخیره شد ✓' : ((r.error || 'ذخیره ناموفق بود') + (r.reason ? ` [کد: ${r.reason}]` : ''));
     if (r.ok) { $('s_packBotToken').value = ''; await loadSettings(); }
   } catch { $('packBotMsg').textContent = 'ارتباط با سرور برقرار نشد.'; }
   finally { $('savePackBot').disabled = false; }

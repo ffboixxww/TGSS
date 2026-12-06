@@ -439,16 +439,9 @@ async function publicInfo(env) {
   } catch {}
   // Only expose a bot username when an encrypted token exists and the current
   // ENC_KEY can decrypt it. Public requests never call Telegram or trigger repairs.
-  const packBot = String(await getSetting(env, 'telegram_pack_bot_username', '')).trim();
-  const encryptedBotToken = String(await getSetting(env, 'telegram_pack_bot_token_enc', '')).trim();
-  let tokenUsable = false;
-  if (encryptedBotToken) {
-    try {
-      const token = await decrypt(env, encryptedBotToken);
-      tokenUsable = isTelegramBotTokenFormat(token);
-    } catch { tokenUsable = false; }
-  }
-  const telegram_pack_bot = tokenUsable && /^[A-Za-z0-9_]{5,32}$/.test(packBot) ? packBot : '';
+  // Public requests never call Telegram; they only use the offline state.
+  const botState = await packBotLocalState(env);
+  const telegram_pack_bot = botState.status === 'ready' ? botState.username : '';
   return { telegram_id: id, telegram_link: link, training_url, telegram_pack_bot,
     telegram_pack_bot_link: telegram_pack_bot ? `https://t.me/${telegram_pack_bot}?start=pack` : '' };
 }
@@ -512,6 +505,22 @@ function isTelegramBotTokenFormat(token) {
   // Use an explicit ASCII digit class to avoid accidental double-escaping of \d.
   // Whitespace around a pasted token is ignored; the token itself is never logged.
   return /^[0-9]{5,}:[A-Za-z0-9_-]{20,}$/.test(String(token ?? '').trim());
+}
+// Identifies the code that is really deployed (shown in the admin panel and GET /api/admin/settings).
+const BUILD_ID = 'tgpack-2026-12-06.2';
+const BOT_USERNAME_RE = /^[A-Za-z0-9_]{5,32}$/;
+// Single source of truth for "is the pack bot configured?". Offline only (no Telegram call):
+// encrypted token row exists, ENC_KEY decrypts it, the token format is valid, username is valid.
+async function packBotLocalState(env) {
+  const encrypted = String(await getSetting(env, 'telegram_pack_bot_token_enc', '')).trim();
+  const username = String(await getSetting(env, 'telegram_pack_bot_username', '')).trim();
+  if (!encrypted) return { status: 'not_configured', username };
+  if (!env.ENC_KEY) return { status: 'enc_key_missing', username };
+  let token;
+  try { token = await decrypt(env, encrypted); } catch { return { status: 'enc_key_mismatch', username }; }
+  if (!isTelegramBotTokenFormat(token)) return { status: 'token_format_invalid', username };
+  if (!BOT_USERNAME_RE.test(username)) return { status: 'username_invalid', username };
+  return { status: 'ready', username, token };
 }
 async function tgPackCall(env, token, method, body) {
   let response, raw;
@@ -1017,38 +1026,30 @@ async function handle(req, env) {
 
     // -- settings --
     if (path === '/api/admin/settings' && m === 'GET') {
-      const hasEncryptedToken = !!String(await getSetting(env, 'telegram_pack_bot_token_enc', '')).trim();
-      const hasEncKey = !!env.ENC_KEY;
-      let telegramPackBotStatus = 'not_configured';
+      const local = await packBotLocalState(env);
+      let telegramPackBotStatus = local.status === 'ready' ? 'connected' : local.status;
       let verifiedUsername = '';
-      if (hasEncryptedToken) {
-        if (!hasEncKey) {
-          telegramPackBotStatus = 'enc_key_missing';
-        } else {
-          try {
-            const token = await decrypt(env, await getSetting(env, 'telegram_pack_bot_token_enc', ''));
-            if (!isTelegramBotTokenFormat(token)) throw new Error('invalid token format');
-            const info = await tgPackCall(env, token, 'getMe');
-            if (!info?.is_bot || !/^[A-Za-z0-9_]{5,32}$/.test(info.username || '')) {
-              telegramPackBotStatus = 'token_invalid';
-            } else {
-              verifiedUsername = info.username;
-              const storedUsername = String(await getSetting(env, 'telegram_pack_bot_username', '')).trim();
-              if (storedUsername !== verifiedUsername) {
-                await env.DB.prepare("INSERT OR REPLACE INTO settings (k,v) VALUES ('telegram_pack_bot_username',?)").bind(verifiedUsername).run();
-              }
-              telegramPackBotStatus = 'connected';
+      let detail = null;
+      if (local.status === 'ready') {
+        try {
+          const info = await tgPackCall(env, local.token, 'getMe');
+          if (!info?.is_bot || !BOT_USERNAME_RE.test(info.username || '')) {
+            telegramPackBotStatus = 'token_invalid';
+          } else {
+            verifiedUsername = info.username;
+            if (local.username !== verifiedUsername) {
+              await env.DB.prepare("INSERT OR REPLACE INTO settings (k,v) VALUES ('telegram_pack_bot_username',?)").bind(verifiedUsername).run();
             }
-          } catch (e) {
-            const message = String(e?.message || '');
-            telegramPackBotStatus = /decrypt|ENC_KEY|operation-specific|invalid access/i.test(message)
-              ? 'enc_key_mismatch'
-              : 'telegram_unreachable_or_token_invalid';
           }
+        } catch (e) {
+          detail = { error_code: e?.telegramCode || null, description: String(e?.message || '').slice(0, 200) };
+          telegramPackBotStatus = e?.network ? 'telegram_network_error'
+            : (e?.telegramCode === 401 || e?.telegramCode === 404) ? 'telegram_401_token_revoked'
+            : 'telegram_error';
         }
       }
       const pi = await publicInfo(env);
-      return json({ max_jobs_per_day: Number(await getSetting(env, 'max_jobs_per_day', '200')), telegram_id: await getSetting(env, 'telegram_id', ''), telegram_link: await getSetting(env, 'telegram_link', ''), training_url: pi.training_url, effective_link: pi.telegram_link, local_processing_mode: (await getSetting(env, 'local_processing_mode', '0')) === '1', telegram_pack_bot_username: verifiedUsername || pi.telegram_pack_bot || '', telegram_pack_bot_configured: telegramPackBotStatus === 'connected', telegram_pack_bot_status: telegramPackBotStatus });
+      return json({ build_id: BUILD_ID, max_jobs_per_day: Number(await getSetting(env, 'max_jobs_per_day', '200')), telegram_id: await getSetting(env, 'telegram_id', ''), telegram_link: await getSetting(env, 'telegram_link', ''), training_url: pi.training_url, effective_link: pi.telegram_link, local_processing_mode: (await getSetting(env, 'local_processing_mode', '0')) === '1', telegram_pack_bot_username: verifiedUsername || pi.telegram_pack_bot || '', telegram_pack_bot_configured: telegramPackBotStatus === 'connected', telegram_pack_bot_status: telegramPackBotStatus, telegram_pack_bot_detail: detail });
     }
     if (path === '/api/admin/settings' && m === 'POST') {
       const b = await readJson(req, 3000);
@@ -1057,7 +1058,7 @@ async function handle(req, env) {
       if (b.max_jobs_per_day !== undefined) stmts.push(put('max_jobs_per_day', String(clampInt(b.max_jobs_per_day, 1, 100000, 200))));
       if (b.telegram_pack_bot_token !== undefined) {
         const botToken = str(b.telegram_pack_bot_token, 200).trim().replace(/^bot(?=\d)/i, '');
-        if (!/^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(botToken)) return json({ error: 'فرمت توکن ربات معتبر نیست.' }, 400);
+        if (!isTelegramBotTokenFormat(botToken)) return json({ error: 'فرمت توکن ربات معتبر نیست.' }, 400);
         if (!env.ENC_KEY) return json({ error: 'Secret با نام ENC_KEY در تنظیمات Worker ثبت نشده است؛ ابتدا آن را تنظیم کن.' }, 503);
         let botInfo;
         try { botInfo = await tgPackCall(env, botToken, 'getMe'); }
@@ -1099,23 +1100,20 @@ async function handle(req, env) {
         }
         stmts.push(put('training_url', training));
       }
-      if (stmts.length) await env.DB.batch(stmts);
+      if (stmts.length) {
+        try { await env.DB.batch(stmts); }
+        catch { return json({ error: 'نوشتن در دیتابیس ناموفق بود؛ دوباره تلاش کن.', reason: 'db_write_failed', build_id: BUILD_ID }, 500); }
+      }
       const savedPublicInfo = await publicInfo(env);
-      if (b.telegram_pack_bot_token !== undefined && !savedPublicInfo.telegram_pack_bot) {
-        // Report exactly which post-save check failed (never the token itself).
-        let reason = 'unknown';
-        try {
-          const encSaved = String(await getSetting(env, 'telegram_pack_bot_token_enc', '')).trim();
-          const userSaved = String(await getSetting(env, 'telegram_pack_bot_username', '')).trim();
-          if (!encSaved) reason = 'token_not_in_db';
-          else if (!/^[A-Za-z0-9_]{5,32}$/.test(userSaved)) reason = 'username_invalid_in_db';
-          else {
-            let plain;
-            try { plain = await decrypt(env, encSaved); } catch { reason = 'decrypt_failed_enc_key'; }
-            if (plain !== undefined) reason = isTelegramBotTokenFormat(plain) ? 'unknown' : 'decrypted_token_format_invalid';
-          }
-        } catch { reason = 'db_read_failed'; }
-        return json({ error: 'توکن اعتبارسنجی شد اما تنظیمات ربات در دیتابیس تأیید نشد؛ دوباره ذخیره کن.', reason }, 500);
+      if (b.telegram_pack_bot_token !== undefined) {
+        // Verify directly against D1 (not via publicInfo): the stored token must decrypt to
+        // exactly the submitted token and the stored username must equal getMe's username.
+        const saved = await packBotLocalState(env);
+        const submitted = str(b.telegram_pack_bot_token, 200).trim().replace(/^bot(?=\d)/i, '');
+        let reason = '';
+        if (saved.status !== 'ready') reason = saved.status === 'not_configured' ? 'token_not_in_db' : saved.status;
+        else if (saved.token !== submitted) reason = 'stored_token_differs';
+        if (reason) return json({ error: 'توکن اعتبارسنجی شد اما تنظیمات ربات در دیتابیس تأیید نشد؛ دوباره ذخیره کن.', reason, build_id: BUILD_ID }, 500);
       }
       return json({ ok: true, ...savedPublicInfo, local_processing_mode: (await getSetting(env, 'local_processing_mode', '0')) === '1' });
     }
@@ -1306,4 +1304,4 @@ export default {
 };
 
 // Exported only for the local Node test suite; it does not add a public HTTP route.
-export { okBase, isTelegramBotTokenFormat };
+export { okBase, isTelegramBotTokenFormat, BUILD_ID };
