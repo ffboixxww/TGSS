@@ -604,15 +604,17 @@ async function processTelegramPack(env, id) {
   const sticker = JSON.stringify({ sticker: 'attach://tgfile', format: 'animated', emoji_list: ['👍'] });
   const fd = new FormData();
   fd.append('user_id', String(job.telegram_uid));
+  fd.append('name', job.pack_name);
   if (done === 0) {
-    fd.append('name', job.pack_name);
     fd.append('title', job.pack_title);
     fd.append('sticker_type', 'custom_emoji');
     fd.append('stickers', `[${sticker}]`);
   } else {
     fd.append('sticker', sticker);
   }
-  fd.append('tgfile', new Blob([pending.data], { type: 'application/x-tgsticker' }), `sticker_${pending.idx}.tgs`);
+  // D1 reads BLOB columns as arrays of byte values.
+  const fileBytes = new Uint8Array(pending.data);
+  fd.append('tgfile', new Blob([fileBytes], { type: 'application/x-tgsticker' }), `sticker_${pending.idx}.tgs`);
   await env.DB.prepare('UPDATE tg_pack_jobs SET inflight_idx=?,inflight_count=?,updated_at=? WHERE id=?')
     .bind(pending.idx, done, now(), id).run();
   try {
@@ -634,7 +636,7 @@ async function processTelegramPack(env, id) {
   const newDone = done + 1;
   const final = newDone >= Number(job.total);
   await env.DB.prepare("UPDATE tg_pack_jobs SET done=?,inflight_idx=NULL,inflight_count=NULL,status=?,progress=?,updated_at=? WHERE id=?")
-    .bind(newDone, final ? 'تمام فایل‌ها در پک تلگرام قرار گرفتند' : `آپلود ${newDone} از ${job.total}`, final ? 'done' : 'queued', now(), id).run();
+    .bind(newDone, final ? 'done' : 'queued', final ? 'تمام فایل‌ها در پک تلگرام قرار گرفتند' : `آپلود ${newDone} از ${job.total}`, now(), id).run();
   if (!final) await env.QUEUE.send({ kind: 'tgpack', id });
 }
 
