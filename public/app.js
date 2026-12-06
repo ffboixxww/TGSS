@@ -398,9 +398,10 @@ function telegramPackDialog(job, botName) {
   d.id = 'tgPackDialog';
   d.className = 'tg-pack-dialog';
   d.innerHTML = `<form method="dialog" class="tg-pack-panel">
-    <button class="tg-pack-close" value="cancel" aria-label="بستن">×</button>
+    <button type="button" class="tg-pack-close" id="tgPackX" aria-label="بستن">×</button>
     <div class="tg-pack-kicker">TELEGRAM PACK BUILDER</div>
     <h2>ساخت پک در تلگرام</h2>
+    <div class="tg-pack-warn" role="alert"><b>حتماً ربات را Start بزنید!</b> اگر Start نزنید، پک ساخته نمی‌شود. لینک نهایی پک هم همین‌جا نمایش داده می‌شود و ربات آن را در تلگرام برایتان می‌فرستد.</div>
     <p class="mut">۱) ابتدا ربات پک‌ساز را باز کن و حتماً روی Start بزن؛ بدون Start امکان ساخت پک وجود ندارد.</p>
     <a class="tg-pack-link" href="${botLink}" target="_blank" rel="noopener noreferrer">۱. باز کردن ربات پک‌ساز @${esc(botName || '')} و زدن Start ↗</a>
     <p class="mut">۲) سپس برای پیدا کردن شناسه عددی حساب تلگرامت، ربات @myidbot را باز کن و دستور /start را بفرست.</p>
@@ -408,7 +409,7 @@ function telegramPackDialog(job, botName) {
     <label for="tgPackUid">آیدی عددی تلگرام</label>
     <input id="tgPackUid" inputmode="numeric" autocomplete="off" placeholder="مثلاً 123456789" maxlength="15" required>
     <label for="tgPackTitle">عنوان پک</label>
-    <input id="tgPackTitle" maxlength="64" value="${esc(job.name || '')}" placeholder="عنوان نمایشی پک" required>
+    <input id="tgPackTitle" maxlength="64" value="${esc(String(job.name || '').replace(/\.zip$/i, '').replace(/\s*\(\d+\)$/, ''))}" placeholder="عنوان نمایشی پک" required>
     <label for="tgPackName">لینک یا نام پک</label>
     <input id="tgPackName" dir="ltr" maxlength="180" placeholder="https://t.me/addemoji/MyPack" required>
     <p class="mut">توکن ربات را مدیر در پنل مدیریت ثبت می‌کند و کاربران آن را نمی‌بینند. نام کاربری ربات خودکار از روی توکن خوانده می‌شود و به انتهای نام پک اضافه خواهد شد. کاربر فقط آیدی عددی، عنوان پک و لینک/نام پک را وارد می‌کند.</p>
@@ -421,6 +422,8 @@ function telegramPackDialog(job, botName) {
   document.body.appendChild(d);
   d.showModal();
   d.querySelector('#tgPackCancel').onclick = closeTelegramPackDialog;
+  d.querySelector('#tgPackX').onclick = closeTelegramPackDialog;
+  d.addEventListener('cancel', (e) => { e.preventDefault(); closeTelegramPackDialog(); });
   d.querySelector('form').addEventListener('submit', e => { e.preventDefault(); });
   d.querySelector('#tgPackStart').onclick = async () => {
     const btn = d.querySelector('#tgPackStart');
@@ -465,7 +468,8 @@ function telegramPackDialog(job, botName) {
         if (finalState.status === 'failed') throw new Error(finalState.error || 'ساخت پک ناموفق شد.');
       }
       if (finalState?.status !== 'done') throw new Error('زمان انتظار به پایان رسید؛ وضعیت پک را بعداً دوباره بررسی کن.');
-      progress.innerHTML = `پک با موفقیت ساخته شد ✓<br><a href="${esc(finalState.link)}" target="_blank" rel="noopener noreferrer">باز کردن پک در تلگرام ↗</a>`;
+      progress.innerHTML = `پک با موفقیت ساخته شد ✓<br>لینک پک: <a dir="ltr" href="${esc(finalState.link)}" target="_blank" rel="noopener noreferrer">${esc(finalState.link)}</a><br>همین لینک در تلگرام هم از طرف ربات برایتان ارسال شد.<br><button type="button" class="sec" id="tgPackCloseDone">بستن پنجره</button>`;
+      const doneBtn = d.querySelector('#tgPackCloseDone'); if (doneBtn) doneBtn.onclick = closeTelegramPackDialog;
       btn.textContent = 'پک ساخته شد';
       toast('پک تلگرام با موفقیت ساخته شد ✓');
     } catch (err) {

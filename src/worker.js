@@ -551,6 +551,17 @@ async function tgPackCall(env, token, method, body) {
 async function getPackJob(env, id) {
   return env.DB.prepare('SELECT * FROM tg_pack_jobs WHERE id=?').bind(id).first();
 }
+// Best-effort: the bot messages the user the final pack link. Never fails the job.
+async function notifyPackDone(env, token, job) {
+  try {
+    const link = `https://t.me/addemoji/${job.pack_name}`;
+    await tgPackCall(env, token, 'sendMessage', new URLSearchParams({
+      chat_id: String(job.telegram_uid),
+      text: `✅ پک ایموجی شما ساخته شد:\n${link}`,
+      disable_web_page_preview: 'false',
+    }));
+  } catch (e) { console.log('pack link notify failed', String(e?.message || e).slice(0, 120)); }
+}
 async function processTelegramPack(env, id) {
   const job = await getPackJob(env, id);
   if (!job || !['queued', 'processing'].includes(job.status)) return;
@@ -569,6 +580,7 @@ async function processTelegramPack(env, id) {
     if (!left) {
       await env.DB.prepare("UPDATE tg_pack_jobs SET status='done',progress='تمام فایل‌ها در پک تلگرام قرار گرفتند',updated_at=? WHERE id=?").bind(now(), id).run();
       await env.DB.prepare('UPDATE tg_pack_files SET data=NULL WHERE pack_id=?').bind(id).run();
+      await notifyPackDone(env, token, job);
     } else {
       await env.DB.prepare("UPDATE tg_pack_jobs SET status='failed',error='برخی فایل‌ها در دسترس نیستند.',updated_at=? WHERE id=?").bind(now(), id).run();
     }
@@ -648,7 +660,8 @@ async function processTelegramPack(env, id) {
   const final = newDone >= Number(job.total);
   await env.DB.prepare("UPDATE tg_pack_jobs SET done=?,inflight_idx=NULL,inflight_count=NULL,status=?,progress=?,updated_at=? WHERE id=?")
     .bind(newDone, final ? 'done' : 'queued', final ? 'تمام فایل‌ها در پک تلگرام قرار گرفتند' : `آپلود ${newDone} از ${job.total}`, now(), id).run();
-  if (!final) await env.QUEUE.send({ kind: 'tgpack', id });
+  if (final) await notifyPackDone(env, token, job);
+  else await env.QUEUE.send({ kind: 'tgpack', id });
 }
 
 const AUTH_ERR = () => json({ error: 'ابتدا وارد شو', code: 'auth' }, 401);

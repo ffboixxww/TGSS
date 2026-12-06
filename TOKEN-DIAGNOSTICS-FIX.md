@@ -4,3 +4,4 @@
 - POST verifies directly against D1 after saving (stored token must equal the submitted one) and returns `reason` + `build_id` on failure. publicInfo no longer calls Telegram.
 - Admin panel shows Persian messages, the reason code and the deployed build id. A missing build id means old code is deployed.
 - Tests: tests/pack-bot-state.test.mjs (18/18 total). No schema, wrangler.toml or secret changes.
+- Pack dialog: X/Esc/cancel close the window; warning to press Start; bot sends final pack link to the user via sendMessage (best effort); link also shown in dialog.
