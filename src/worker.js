@@ -507,7 +507,7 @@ function isTelegramBotTokenFormat(token) {
   return /^[0-9]{5,}:[A-Za-z0-9_-]{20,}$/.test(String(token ?? '').trim());
 }
 // Identifies the code that is really deployed (shown in the admin panel and GET /api/admin/settings).
-const BUILD_ID = 'tgpack-2026-12-06.3';
+const BUILD_ID = 'tgpack-2026-12-06.5';
 const BOT_USERNAME_RE = /^[A-Za-z0-9_]{5,32}$/;
 // Single source of truth for "is the pack bot configured?". Offline only (no Telegram call):
 // encrypted token row exists, ENC_KEY decrypts it, the token format is valid, username is valid.
@@ -562,6 +562,15 @@ async function notifyPackDone(env, token, job) {
     }));
   } catch (e) { console.log('pack link notify failed', String(e?.message || e).slice(0, 120)); }
 }
+// Best-effort: tell the user in Telegram that the pack failed and why. Never throws, never includes the token.
+async function notifyPackFailed(env, token, job, reason) {
+  try {
+    await tgPackCall(env, token, 'sendMessage', new URLSearchParams({
+      chat_id: String(job.telegram_uid),
+      text: `❌ ساخت پک ایموجی «${String(job.pack_title || '').slice(0, 60)}» با مشکل روبه‌رو شد.\n\nدلیل: ${String(reason || 'نامشخص').slice(0, 300)}\n\nمی‌توانی دوباره از سایت با یک نام پک جدید تلاش کنی.`,
+    }));
+  } catch (e) { console.log('pack failure notify failed', String(e?.message || e).slice(0, 120)); }
+}
 async function processTelegramPack(env, id) {
   const job = await getPackJob(env, id);
   if (!job || !['queued', 'processing'].includes(job.status)) return;
@@ -583,6 +592,7 @@ async function processTelegramPack(env, id) {
       await notifyPackDone(env, token, job);
     } else {
       await env.DB.prepare("UPDATE tg_pack_jobs SET status='failed',error='برخی فایل‌ها در دسترس نیستند.',updated_at=? WHERE id=?").bind(now(), id).run();
+      await notifyPackFailed(env, token, job, 'برخی فایل‌ها در دسترس نیستند.');
     }
     return;
   }
@@ -629,6 +639,7 @@ async function processTelegramPack(env, id) {
   if (done === 0 && existingCount > 0) {
     await env.DB.prepare("UPDATE tg_pack_jobs SET status='failed',error=?,updated_at=? WHERE id=?")
       .bind('این نام پک از قبل در تلگرام وجود دارد. یک لینک با نام جدید انتخاب کن.', now(), id).run();
+    await notifyPackFailed(env, token, job, 'این نام پک از قبل در تلگرام وجود دارد. یک لینک با نام جدید انتخاب کن.');
     return;
   }
   const sticker = JSON.stringify({ sticker: 'attach://tgfile', format: 'animated', emoji_list: ['👍'] });
@@ -660,6 +671,7 @@ async function processTelegramPack(env, id) {
       .bind(String(e.message).slice(0, 350), id, pending.idx).run();
     await env.DB.prepare("UPDATE tg_pack_jobs SET status='failed',error=?,inflight_idx=NULL,inflight_count=NULL,updated_at=? WHERE id=?")
       .bind(String(e.message).slice(0, 350), now(), id).run();
+    await notifyPackFailed(env, token, job, `${String(e.message).slice(0, 250)} (فایل شماره ${Number(pending.idx) + 1})`);
     return;
   }
   await env.DB.prepare("UPDATE tg_pack_files SET status='done',data=NULL,error='' WHERE pack_id=? AND idx=?")
@@ -1313,14 +1325,28 @@ export default {
     // The browser separately removes the original ZIP and generated output from IndexedDB.
     await env.DB.prepare(`DELETE FROM jobs WHERE ${JOB_CREATED_SECONDS_SQL}>0 AND ${JOB_CREATED_SECONDS_SQL}<=?`).bind(t - 86400).run();
     await env.DB.prepare('DELETE FROM rl WHERE reset_at<?').bind(t).run();
+    // Pack jobs that are still unfinished after 3 hours are failed and the user is told in Telegram.
+    const { results: stuckPacks } = await env.DB.prepare("SELECT * FROM tg_pack_jobs WHERE status IN ('queued','processing') AND created_at<? LIMIT 10").bind(t - 3 * 3600).all();
+    for (const p of stuckPacks || []) {
+      const msg = 'ساخت پک بیش از حد طول کشید و متوقف شد.';
+      const r = await env.DB.prepare("UPDATE tg_pack_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND status IN ('queued','processing')").bind(msg, t, p.id).run();
+      if (!r.meta?.changes) continue;
+      try { await notifyPackFailed(env, await decrypt(env, p.token_enc), p, msg); } catch {}
+    }
     // Requeue Telegram pack jobs that were interrupted by a Worker restart.
     const { results: stalePacks } = await env.DB.prepare("SELECT id FROM tg_pack_jobs WHERE status IN ('queued','processing') AND updated_at<? LIMIT 20").bind(t - 180).all();
     for (const p of stalePacks || []) {
       await env.DB.prepare("UPDATE tg_pack_jobs SET status='queued',updated_at=? WHERE id=? AND status IN ('queued','processing')").bind(t, p.id).run();
       try { await env.QUEUE.send({ kind: 'tgpack', id: p.id }); } catch (e) { console.error('Telegram pack requeue failed', String(e?.message || e)); }
     }
-    await env.DB.prepare('DELETE FROM tg_pack_files WHERE pack_id IN (SELECT id FROM tg_pack_jobs WHERE created_at<?)').bind(t - 86400).run();
-    await env.DB.prepare('DELETE FROM tg_pack_jobs WHERE created_at<?').bind(t - 86400).run();
+    // Retention: a finished/failed pack job (and any file rows) is removed 24h after it FINISHED (updated_at),
+    // not after it was created. Unfinished uploads expire 24h after creation; queued/processing jobs are never
+    // deleted mid-run (hard cap: 7 days).
+    const TG_GONE = "(status IN ('done','failed') AND updated_at<?) OR (status='uploading' AND created_at<?) OR created_at<?";
+    await env.DB.prepare(`DELETE FROM tg_pack_files WHERE pack_id IN (SELECT id FROM tg_pack_jobs WHERE ${TG_GONE})`).bind(t - 86400, t - 86400, t - 7 * 86400).run();
+    await env.DB.prepare(`DELETE FROM tg_pack_jobs WHERE ${TG_GONE}`).bind(t - 86400, t - 86400, t - 7 * 86400).run();
+    // Safety net: file bytes of a job that is already done are never kept.
+    await env.DB.prepare("UPDATE tg_pack_files SET data=NULL WHERE data IS NOT NULL AND pack_id IN (SELECT id FROM tg_pack_jobs WHERE status='done')").run();
   },
 };
 

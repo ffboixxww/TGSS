@@ -413,6 +413,7 @@ function telegramPackDialog(job, botName) {
     <label for="tgPackName">لینک یا نام پک</label>
     <input id="tgPackName" dir="ltr" maxlength="180" placeholder="https://t.me/addemoji/MyPack" required>
     <p class="mut">توکن ربات را مدیر در پنل مدیریت ثبت می‌کند و کاربران آن را نمی‌بینند. نام کاربری ربات خودکار از روی توکن خوانده می‌شود و به انتهای نام پک اضافه خواهد شد. کاربر فقط آیدی عددی، عنوان پک و لینک/نام پک را وارد می‌کند.</p>
+    <div id="tgPackNotice" class="tg-pack-warn" role="status" aria-live="polite" hidden></div>
     <div id="tgPackProgress" class="tg-pack-progress" role="status" aria-live="polite"></div>
     <div class="tg-pack-actions">
       <button type="button" class="sec" id="tgPackCancel">انصراف</button>
@@ -434,6 +435,13 @@ function telegramPackDialog(job, botName) {
     if (!/^\d{5,15}$/.test(telegram_uid)) { progress.textContent = 'آیدی عددی معتبر نیست؛ آن را از @myidbot کپی کن.'; return; }
     if (!title || title.length > 64 || !pack_link) { progress.textContent = 'عنوان و لینک پک را کامل وارد کن.'; return; }
     btn.disabled = true; d.querySelector('#tgPackCancel').disabled = true;
+    const notice = d.querySelector('#tgPackNotice');
+    const stayMsg = '<b>در سایت بمان!</b> تا پایان آپلود فایل‌ها صفحه را نبند و از سایت خارج نشو.';
+    const leaveMsg = '<b>✓ می‌توانی از سایت بیرون بروی.</b> فایل‌ها کامل دریافت شد؛ ساخت پک در پس‌زمینه ادامه دارد و لینک نهایی در تلگرام برایت ارسال می‌شود.';
+    const guard = (e) => { e.preventDefault(); e.returnValue = ''; };
+    const closeBtnOk = () => { const c = d.querySelector('#tgPackCancel'); c.disabled = false; c.textContent = 'بستن پنجره'; };
+    window.addEventListener('beforeunload', guard);
+    notice.innerHTML = stayMsg; notice.hidden = false;
     progress.textContent = 'در حال خواندن فایل‌های پک خروجی…';
     try {
       const result = await getLocalResult(job.id);
@@ -456,6 +464,9 @@ function telegramPackDialog(job, botName) {
       }
       const started = await api(`/api/telegram-packs/${packId}/start`, { method:'POST', body: JSON.stringify({}) });
       if (!started.ok) throw new Error(started.j?.error || 'شروع پردازش ناموفق بود.');
+      window.removeEventListener('beforeunload', guard);
+      notice.innerHTML = leaveMsg;
+      closeBtnOk();
       progress.textContent = 'فایل‌ها دریافت شدند؛ در حال ساخت پک در تلگرام…';
       let finalState = null;
       for (let n=0; n<900; n++) {
@@ -470,9 +481,12 @@ function telegramPackDialog(job, botName) {
       if (finalState?.status !== 'done') throw new Error('زمان انتظار به پایان رسید؛ وضعیت پک را بعداً دوباره بررسی کن.');
       progress.innerHTML = `پک با موفقیت ساخته شد ✓<br>لینک پک: <a dir="ltr" href="${esc(finalState.link)}" target="_blank" rel="noopener noreferrer">${esc(finalState.link)}</a><br>همین لینک در تلگرام هم از طرف ربات برایتان ارسال شد.<br><button type="button" class="sec" id="tgPackCloseDone">بستن پنجره</button>`;
       const doneBtn = d.querySelector('#tgPackCloseDone'); if (doneBtn) doneBtn.onclick = closeTelegramPackDialog;
+      notice.innerHTML = '<b>✓ تمام شد.</b> پک ساخته شد و لینک در تلگرام هم ارسال شد؛ می‌توانی از سایت بیرون بروی.';
       btn.textContent = 'پک ساخته شد';
       toast('پک تلگرام با موفقیت ساخته شد ✓');
     } catch (err) {
+      window.removeEventListener('beforeunload', guard);
+      notice.hidden = true;
       progress.textContent = err?.message || 'خطای ناشناخته';
       btn.disabled = false; d.querySelector('#tgPackCancel').disabled = false;
     }

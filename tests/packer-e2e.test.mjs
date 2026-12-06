@@ -102,3 +102,41 @@ test('user who did not press Start gets a clear 400', async () => {
   const r = await mk(1, 'NoStart', '999999999');
   assert.equal(r.c.status, 400);
 });
+
+test('retention: done pack data is wiped at once; job+files deleted 24h after completion, not before', async () => {
+  const { id } = await mk(3, 'RetainPack');
+  await drainQueue();
+  assert.equal((await state(id)).status, 'done');
+  const rows = H.sql.prepare('SELECT COUNT(*) n FROM tg_pack_files WHERE pack_id=? AND data IS NOT NULL').get(id);
+  assert.equal(rows.n, 0);
+  // created long ago but finished just now -> must survive
+  const t = Math.floor(Date.now() / 1000);
+  H.sql.prepare('UPDATE tg_pack_jobs SET created_at=? WHERE id=?').run(t - 3 * 86400, id);
+  await worker_.scheduled({}, env);
+  assert.equal(H.sql.prepare('SELECT COUNT(*) n FROM tg_pack_jobs WHERE id=?').get(id).n, 1);
+  // finished more than 24h ago -> deleted together with its file rows
+  H.sql.prepare('UPDATE tg_pack_jobs SET updated_at=? WHERE id=?').run(t - 86400 - 60, id);
+  await worker_.scheduled({}, env);
+  assert.equal(H.sql.prepare('SELECT COUNT(*) n FROM tg_pack_jobs WHERE id=?').get(id).n, 0);
+  assert.equal(H.sql.prepare('SELECT COUNT(*) n FROM tg_pack_files WHERE pack_id=?').get(id).n, 0);
+});
+
+test('bot messages the user when the pack fails (permanent error, existing name, stuck job)', async () => {
+  tg.messages.length = 0;
+  const a = await mk(2, 'RetainPack2'); await drainQueue();
+  const b = await mk(2, 'RetainPack2'); await drainQueue();
+  assert.equal((await state(b.id)).status, 'failed');
+  assert.ok(tg.messages.some((m) => /❌/.test(m.text) && /وجود دارد/.test(m.text)), 'existing-name notice');
+  tg.messages.length = 0;
+  const c = await mk(3, 'RejectMsg'); await deliver();
+  let n = 0;
+  await withFetch(async (f0, u, i) => (String(u).includes('addStickerToSet') && n++ === 0) ? new Response(JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: STICKER_VIDEO_BIG' }), { status: 400 }) : f0(u, i), () => deliver());
+  assert.ok(tg.messages.some((m) => /STICKER_VIDEO_BIG/.test(m.text) && String(m.chat_id) === '555000111'), 'permanent-error notice');
+  tg.messages.length = 0;
+  const d = await mk(2, 'StuckPack');
+  H.sql.prepare('UPDATE tg_pack_jobs SET created_at=? WHERE id=?').run(Math.floor(Date.now() / 1000) - 4 * 3600, d.id);
+  queue.length = 0;
+  await worker_.scheduled({}, env);
+  assert.equal((await state(d.id)).status, 'failed');
+  assert.ok(tg.messages.some((m) => /طول کشید/.test(m.text)), 'stuck notice');
+});
