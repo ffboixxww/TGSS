@@ -508,7 +508,7 @@ function isTelegramBotTokenFormat(token) {
   return /^[0-9]{5,}:[A-Za-z0-9_-]{20,}$/.test(String(token ?? '').trim());
 }
 // Identifies the code that is really deployed (shown in the admin panel and GET /api/admin/settings).
-const BUILD_ID = 'tgpack-2026-12-06.10-skip-replace';
+const BUILD_ID = 'tgpack-2026-12-06.11-wrong-file-type-skip';
 const BOT_USERNAME_RE = /^[A-Za-z0-9_]{5,32}$/;
 // Single source of truth for "is the pack bot configured?". Offline only (no Telegram call):
 // encrypted token row exists, ENC_KEY decrypts it, the token format is valid, username is valid.
@@ -621,9 +621,16 @@ async function notifyPackFailed(env, token, job, reason) {
 }
 const TG_FILE_REJECTION = /STICKER_(?:FILE_INVALID|TGS_NOT_SUPPORTED|INVALID|PNG_DIMENSIONS|VIDEO_[A-Z_]+|EMOJI_INVALID)|(?:wrong|invalid|corrupt|unsupported).{0,35}(?:sticker|file|tgs|lottie)|(?:sticker|tgs|lottie|gzip|file).{0,45}(?:invalid|corrupt|unsupported|too (?:big|large)|dimensions|format|parse|empty|missing|not supported)/i;
 function isTelegramFileRejection(error, stage) {
-  if (Number(error?.telegramCode) !== 400) return false;
-  // Do not classify user/chat/permission failures as bad sticker files, even at uploadStickerFile.
-  return TG_FILE_REJECTION.test(String(error?.message || ''));
+  const message = String(error?.message || error?.description || '');
+  const code = Number(error?.telegramCode ?? error?.error_code ?? error?.status);
+
+  // Telegram's uploadStickerFile can return this exact 400 for a single malformed
+  // TGS. Treat it as a per-file rejection even if an intermediary omitted the
+  // numeric error_code, but ONLY at the file-upload stage. Do not skip user/chat,
+  // permission, token, set-name, or other pack-level errors.
+  if (stage === 'uploadStickerFile' && /\bwrong\s+file\s+type\b/i.test(message)) return true;
+  if (code !== 400) return false;
+  return TG_FILE_REJECTION.test(message);
 }
 // File bytes are stored as base64 text (D1 BLOB round-trips are not relied on); legacy BLOB rows are still readable.
 function packFileBytes(data) {

@@ -104,6 +104,33 @@ test('existing pack name fails cleanly; a rejected sticker is skipped and later 
 
 
 
+test('exact Telegram uploadStickerFile wrong file type error skips only that TGS and continues', async () => {
+  tg.calls.length = 0;
+  tg.messages.length = 0;
+  const { id } = await mk(16, 'WrongFileType014');
+  let rejected = false;
+  await withFetch(async (f0, u, i) => {
+    if (!rejected && String(u).includes('uploadStickerFile')) {
+      rejected = true;
+      return new Response(JSON.stringify({
+        ok: false,
+        error_code: 400,
+        description: 'Bad Request: wrong file type',
+      }), { status: 400 });
+    }
+    return f0(u, i);
+  }, () => drainQueue());
+
+  const st = await state(id);
+  assert.equal(st.status, 'done');
+  assert.equal(st.done, 15);
+  assert.equal(st.skipped_count, 1);
+  assert.equal(st.files[0].status, 'skipped');
+  assert.equal(st.files[1].status, 'done');
+  assert.equal(tg.sets.get('WrongFileType014_by_EmojiPackBot').stickers.length, 15);
+  assert.ok(tg.messages.some((m) => /جایگزینی/.test(m.text) && /۱ فایل|1 فایل/.test(m.text)));
+});
+
 test('non-file Telegram errors at upload stage stop the pack instead of being skipped', async () => {
   const { id } = await mk(2, 'UserAccessError');
   await withFetch(async (_f0, u) => {
