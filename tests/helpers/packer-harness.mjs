@@ -23,10 +23,11 @@ const DB = {
 
 // ---------- queue mock ----------
 const queue = [];
-const QUEUE = { send: async (b) => { queue.push(b); } };
+export const delays = [];
+const QUEUE = { send: async (b, o) => { queue.push(b); delays.push(o?.delaySeconds ?? 0); } };
 
 // ---------- Telegram mock (strict, mirrors Bot API rules) ----------
-export const tg = { sets: new Map(), calls: [], messages: [], failNext: null, botToken: '123456789:AAFakeTokenFakeTokenFakeToken_xx', bot: 'EmojiPackBot', startedUsers: new Set(['555000111']) };
+export const tg = { uploads: new Map(), sets: new Map(), calls: [], messages: [], failNext: null, botToken: '123456789:AAFakeTokenFakeTokenFakeToken_xx', bot: 'EmojiPackBot', startedUsers: new Set(['555000111']) };
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init = {}) => {
   const u = new URL(String(url));
@@ -47,21 +48,31 @@ globalThis.fetch = async (url, init = {}) => {
     case 'getChat': return tg.startedUsers.has(p.chat_id) ? reply({ ok: true, result: { id: Number(p.chat_id), type: 'private' } }) : bad('chat not found');
     case 'sendMessage': tg.messages.push(p); return reply({ ok: true, result: {} });
     case 'getStickerSet': { const s = tg.sets.get(p.name); return s ? reply({ ok: true, result: { name: p.name, stickers: s.stickers } }) : bad('STICKERSET_INVALID'); }
+    case 'uploadStickerFile': {
+      if (!tg.startedUsers.has(p.user_id)) return bad('user not found');
+      if (p.sticker_format !== 'animated') return bad('wrong sticker format');
+      const f = files.sticker; if (!f) return bad('there is no sticker in the request');
+      const buf = Buffer.from(await f.arrayBuffer());
+      if (buf[0] !== 0x1f || buf[1] !== 0x8b) return bad('wrong file type');
+      if (!/\.tgs$/.test(f.name || '')) return bad('wrong file type');
+      const fid = 'FID' + (tg.uploads.size + 1); tg.uploads.set(fid, buf.length);
+      return reply({ ok: true, result: { file_id: fid, file_unique_id: 'u' + fid } });
+    }
     case 'createNewStickerSet': {
       for (const k of ['user_id', 'name', 'title', 'stickers']) if (!p[k]) return bad(`can't parse: missing ${k}`);
       if (!tg.startedUsers.has(p.user_id)) return bad('user not found');
       if (!p.name.toLowerCase().endsWith('_by_' + tg.bot.toLowerCase())) return bad('invalid sticker set name is specified');
       if (tg.sets.has(p.name)) return bad('sticker set name is already occupied');
       let arr; try { arr = JSON.parse(p.stickers); } catch { return bad("can't parse stickers JSON"); }
-      for (const s of arr) { if (!s.format) return bad('sticker format must be non-empty'); if (!/^attach:\/\//.test(s.sticker)) return bad('bad sticker'); const f = files[s.sticker.slice(9)]; if (!f) return bad('there is no sticker in the request'); const b = Buffer.from(await f.arrayBuffer()); if (b[0] !== 0x1f || b[1] !== 0x8b) return bad('wrong file type'); if (!s.emoji_list?.length) return bad('emoji list empty'); }
+      for (const s of arr) { if (!s.format) return bad('sticker format must be non-empty'); if (!tg.uploads.has(s.sticker)) return bad('wrong file type'); if (!s.emoji_list?.length) return bad('emoji list empty'); }
       tg.sets.set(p.name, { stickers: arr.map((_, i) => ({ i })) });
       return reply({ ok: true, result: true });
     }
     case 'addStickerToSet': {
       const s = tg.sets.get(p.name); if (!s) return bad('STICKERSET_INVALID');
       if (!p.sticker) return bad("can't parse sticker");
-      const st = JSON.parse(p.sticker); const f = files[st.sticker.replace('attach://', '')];
-      if (!f) return bad('there is no sticker in the request'); if (!st.format) return bad('sticker format must be non-empty');
+      const st = JSON.parse(p.sticker);
+      if (!tg.uploads.has(st.sticker)) return bad('wrong file type'); if (!st.format) return bad('sticker format must be non-empty');
       if (s.stickers.length >= 200) return bad('STICKERS_TOO_MUCH');
       s.stickers.push({ i: s.stickers.length }); return reply({ ok: true, result: true });
     }

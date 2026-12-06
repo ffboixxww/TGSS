@@ -140,3 +140,45 @@ test('bot messages the user when the pack fails (permanent error, existing name,
   assert.equal((await state(d.id)).status, 'failed');
   assert.ok(tg.messages.some((m) => /طول کشید/.test(m.text)), 'stuck notice');
 });
+
+test('stored bytes round-trip exactly and are uploaded via uploadStickerFile (not attach://)', async () => {
+  tg.calls.length = 0;
+  const { id } = await mk(2, 'RoundTrip'); await drainQueue();
+  assert.equal((await state(id)).status, 'done');
+  assert.ok(tg.calls.some((c) => c.method === 'uploadStickerFile' && c.files.includes('sticker')));
+  assert.ok(tg.calls.filter((c) => c.method === 'createNewStickerSet' || c.method === 'addStickerToSet').every((c) => c.files.length === 0));
+});
+
+test('corrupted stored data is caught before Telegram with a clear diagnostic', async () => {
+  const { id } = await mk(1, 'CorruptPack', '555000111').catch(() => ({}));
+  // create is rate-limit safe here; corrupt the row after upload but before delivery
+  const c = await call('/api/telegram-packs', { method: 'POST', cookie: s.cookie, body: { source_job_id: s.jobId, telegram_uid: '555000111', title: 'T', pack_link: 'CorruptPack2' } });
+  const pid = c.j.id;
+  await call(`/api/telegram-packs/${pid}/files?idx=0&name=E0.tgs`, { method: 'POST', cookie: s.cookie, raw: makeTgs(0), headers: hdr });
+  H.sql.prepare("UPDATE tg_pack_files SET data='AAAA' WHERE pack_id=?").run(pid);
+  await call(`/api/telegram-packs/${pid}/start`, { method: 'POST', cookie: s.cookie, body: {} });
+  await drainQueue();
+  const st = await state(pid);
+  assert.equal(st.status, 'failed'); assert.match(st.error, /خراب است/);
+});
+
+test('rate-limit friendliness: no getStickerSet per sticker, paced sends, adaptive slowdown after 429', async () => {
+  tg.calls.length = 0; H.delays.length = 0;
+  const { id } = await mk(6, 'PacedPack'); await drainQueue();
+  assert.equal((await state(id)).status, 'done');
+  assert.ok(tg.calls.filter((c) => c.method === 'getStickerSet').length <= 1, 'getStickerSet only for first sticker');
+  assert.ok(H.delays.filter((d) => d >= 2).length >= 5, 'sends are spaced by a delay');
+  // 429 => waits retry_after, bumps pace, pushes updated_at forward so cron cannot re-queue early
+  const p2 = await mk(3, 'PacedPack2'); await deliver();
+  H.delays.length = 0;
+  let n = 0;
+  await withFetch(async (f0, u, i) => (String(u).includes('uploadStickerFile') && n++ === 0) ? new Response(JSON.stringify({ ok: false, error_code: 429, description: 'Too Many Requests: retry after 30', parameters: { retry_after: 30 } }), { status: 429 }) : f0(u, i), () => deliver());
+  assert.ok(H.delays.includes(31));
+  const row = H.sql.prepare('SELECT pace, updated_at, status FROM tg_pack_jobs WHERE id=?').get(p2.id);
+  assert.equal(row.status, 'queued'); assert.equal(row.pace, 6);
+  assert.ok(row.updated_at > Math.floor(Date.now() / 1000) + 25);
+  await worker_.scheduled({}, env);
+  assert.equal(queue.length, 1, 'cron must not add a duplicate message during the flood wait');
+  await drainQueue();
+  assert.equal((await state(p2.id)).status, 'done');
+});

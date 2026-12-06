@@ -456,7 +456,16 @@ function telegramPackDialog(job, botName) {
       const packId = pack.j.id;
       progress.textContent = `در حال آپلود فایل‌ها به سرور: ۰ از ${fa(entries.length)}`;
       for (let i=0; i<entries.length; i++) {
-        const bytes = await entries[i].async('uint8array');
+        let bytes = await entries[i].async('uint8array');
+        // Validate like Telegram does before uploading, so a bad file is named here instead of failing later.
+        const shortName = entries[i].name.split('/').pop();
+        if (globalThis.pako) {
+          let lot;
+          try { lot = JSON.parse(globalThis.pako.ungzip(bytes, { to: 'string' })); }
+          catch { throw new Error(`فایل ${shortName} یک TGS معتبر نیست (gzip یا JSON خراب است).`); }
+          if (lot.w !== 512 || lot.h !== 512) throw new Error(`فایل ${shortName} باید دقیقاً ۵۱۲×۵۱۲ باشد (الان ${lot.w}×${lot.h}).`);
+          if (lot.tgs !== 1) { lot.tgs = 1; bytes = globalThis.pako.gzip(JSON.stringify(lot), { level: 9 }); }
+        } else if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) throw new Error(`فایل ${shortName} gzip نیست.`);
         if (bytes.byteLength > 65536) throw new Error(`فایل ${entries[i].name} بیشتر از ۶۴ کیلوبایت است و تلگرام قبول نمی‌کند.`);
         const uploaded = await api(`/api/telegram-packs/${packId}/files?idx=${i}&name=${encodeURIComponent(entries[i].name.split('/').pop())}`, { method:'POST', body: bytes, headers:{'content-type':'application/octet-stream'} });
         if (!uploaded.ok) throw new Error(uploaded.j?.error || `آپلود فایل ${i+1} ناموفق بود.`);
