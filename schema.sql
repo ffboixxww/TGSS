@@ -29,6 +29,11 @@ CREATE TABLE IF NOT EXISTS tg_pack_jobs (
   done INTEGER NOT NULL DEFAULT 0,
   inflight_idx INTEGER,
   inflight_count INTEGER,
+  pace INTEGER NOT NULL DEFAULT 4,
+  site_url TEXT DEFAULT '',
+  finalize_chat_id TEXT DEFAULT '',
+  finalize_message_id INTEGER,
+  final_notice_sent INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );

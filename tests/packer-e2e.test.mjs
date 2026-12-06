@@ -320,3 +320,102 @@ test('creation pre-check: Telegram 429 on getChat does not block the user with a
     () => call('/api/telegram-packs', { method: 'POST', cookie: s.cookie, body: { source_job_id: s.jobId, telegram_uid: '555000111', title: 'T', pack_link: 'PreCheck429' } }));
   assert.equal(c.status, 200, JSON.stringify(c.j));
 });
+
+test('pack completion notice exposes a site replacement URL and inline finalize callback button', async () => {
+  tg.messages.length = 0;
+  const { id } = await mk(3, 'InlineKeyboardPack');
+  // Skip one file while keeping two successful stickers.
+  await deliver();
+  let rejected = false;
+  await withFetch(async (f0, u, i) => {
+    if (!rejected && String(u).includes('addStickerToSet')) {
+      rejected = true;
+      return new Response(JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: STICKER_TGS_NOT_SUPPORTED' }), { status: 400 });
+    }
+    return f0(u, i);
+  }, () => deliver());
+  await drainQueue();
+  const st = await state(id);
+  assert.equal(st.status, 'done');
+  const notice = tg.messages.find((m) => m.text.includes('فایل توسط تلگرام') || m.text.includes('فایل') && m.text.includes('جایگزینی'));
+  assert.ok(notice, 'Telegram replacement notice exists');
+  const keyboard = JSON.parse(notice.reply_markup);
+  assert.match(keyboard.inline_keyboard[0][0].url, new RegExp(`\\?tgpack=${id}$`));
+  assert.equal(keyboard.inline_keyboard[1][0].callback_data, `tgpack_finalize:${id}`);
+  assert.ok(tg.webhookUrl.endsWith('/api/telegram-pack-webhook'));
+  assert.ok(/^[a-f0-9]{64}$/.test(tg.webhookSecret));
+});
+
+test('owner can finalize without replacement: old message deleted, skipped rows removed, link sent, replacement locked', async () => {
+  tg.messages.length = 0; tg.deletedMessages.length = 0; tg.callbackAnswers.length = 0;
+  const { id } = await mk(3, 'FinalizeWithoutReplace');
+  await deliver();
+  let rejected = false;
+  await withFetch(async (f0, u, i) => {
+    if (!rejected && String(u).includes('addStickerToSet')) {
+      rejected = true;
+      return new Response(JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: STICKER_TGS_NOT_SUPPORTED' }), { status: 400 });
+    }
+    return f0(u, i);
+  }, () => deliver());
+  await drainQueue();
+  let st = await state(id);
+  assert.equal(st.status, 'done'); assert.equal(st.skipped_count, 1);
+  const notice = tg.messages.find((m) => m.reply_markup && JSON.parse(m.reply_markup).inline_keyboard?.some((r) => r.some((b) => b.callback_data === `tgpack_finalize:${id}`)));
+  assert.ok(notice, 'inline finalization button exists');
+  const messageId = tg.messages.indexOf(notice) + 1;
+  const response = await call('/api/telegram-pack-webhook', {
+    method: 'POST',
+    body: { update_id: 7001, callback_query: { id: 'cb-1', from: { id: 555000111 }, data: `tgpack_finalize:${id}`, message: { message_id: messageId, chat: { id: 555000111, type: 'private' } } } },
+    headers: { 'x-telegram-bot-api-secret-token': tg.webhookSecret },
+  });
+  assert.equal(response.status, 200);
+  st = await state(id);
+  assert.equal(st.status, 'finalized');
+  assert.equal(st.skipped_count, 0);
+  assert.ok(st.link.includes('FinalizeWithoutReplace_by_EmojiPackBot'));
+  assert.ok(tg.deletedMessages.some((m) => Number(m.message_id) === messageId));
+  assert.ok(tg.messages.some((m) => m.text.includes('پک شما نهایی شد') && m.text.includes(st.link)));
+  assert.ok(tg.callbackAnswers.some((m) => m.callback_query_id === 'cb-1'));
+  const rejectedReplace = await call(`/api/telegram-packs/${id}/replace?idx=1&name=Late.tgs`, { method: 'POST', cookie: s.cookie, raw: makeTgs(777), headers: hdr });
+  assert.equal(rejectedReplace.status, 409);
+});
+
+test('non-owner callback cannot finalize another user pack', async () => {
+  const { id } = await mk(2, 'WrongCallbackOwner');
+  await drainQueue();
+  // Add one synthetic skipped row and set the job to the partial-success state.
+  await H.sql.prepare("INSERT INTO tg_pack_files (id,pack_id,user_id,idx,name,size,data,status,error) VALUES (?,?,?,?,?,0,NULL,'skipped','bad')").run('b'.repeat(32), id, s.userId, 2, 'bad.tgs');
+  await H.sql.prepare("UPDATE tg_pack_jobs SET status='done' WHERE id=?").run(id);
+  const before = await state(id);
+  const response = await call('/api/telegram-pack-webhook', {
+    method: 'POST',
+    body: { update_id: 7002, callback_query: { id: 'cb-2', from: { id: 999999999 }, data: `tgpack_finalize:${id}`, message: { message_id: 99, chat: { id: 999999999, type: 'private' } } } },
+    headers: { 'x-telegram-bot-api-secret-token': tg.webhookSecret },
+  });
+  assert.equal(response.status, 200);
+  const after = await state(id);
+  assert.equal(after.status, before.status);
+  assert.equal(after.skipped_count, 1);
+});
+
+test('webhook rejects requests without Telegram secret token', async () => {
+  const response = await call('/api/telegram-pack-webhook', {
+    method: 'POST', body: { update_id: 7003, callback_query: { id: 'x', data: 'x' } },
+  });
+  assert.equal(response.status, 401);
+});
+
+test('scheduled recovery completes a callback finalization interrupted after lock acquisition', async () => {
+  const { id } = await mk(2, 'RecoverFinalize');
+  await drainQueue();
+  await H.sql.prepare("INSERT INTO tg_pack_files (id,pack_id,user_id,idx,name,size,data,status,error) VALUES (?,?,?,?,?,0,NULL,'skipped','bad')").run('c'.repeat(32), id, s.userId, 2, 'bad.tgs');
+  const t = Math.floor(Date.now() / 1000);
+  await H.sql.prepare("UPDATE tg_pack_jobs SET status='finalizing',finalize_chat_id='555000111',finalize_message_id=77,final_notice_sent=0,updated_at=? WHERE id=?").run(t - 300, id);
+  await worker_.scheduled({}, env);
+  const st = await state(id);
+  assert.equal(st.status, 'finalized');
+  assert.equal(st.skipped_count, 0);
+  assert.ok(tg.deletedMessages.some((m) => Number(m.message_id) === 77));
+  assert.ok(tg.messages.some((m) => m.text.includes('پک شما نهایی شد') && m.text.includes(st.link)));
+});

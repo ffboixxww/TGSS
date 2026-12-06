@@ -244,6 +244,23 @@ export function stop() {
   closeColorModal(true); colorEntries = []; savedColors = []; committedColorEdits = {};
   updateColorEditBadge(); updateLocalProcessingNotice();
 }
+async function openTelegramPackDeepLink() {
+  let target;
+  try {
+    const currentUrl = new URL(window.location.href);
+    target = currentUrl.searchParams.get('tgpack');
+    if (!/^[a-f0-9]{32}$/.test(String(target || ''))) return;
+    currentUrl.searchParams.delete('tgpack');
+    history.replaceState(null, '', currentUrl.pathname + currentUrl.search + currentUrl.hash);
+  } catch { return; }
+  try {
+    const pack = await api(`/api/telegram-packs/${target}`);
+    if (!pack.ok) throw new Error(pack.j?.error || 'پک برای جایگزینی پیدا نشد.');
+    const pub = await api('/api/public');
+    const localJob = jobs.find((j) => j.id === pack.j.source_job_id) || { id: pack.j.source_job_id, name: pack.j.pack_title || 'پک تلگرام' };
+    telegramPackDialog(localJob, pub.ok ? (pub.j.telegram_pack_bot || '') : '', pack.j);
+  } catch (e) { toast(e?.message || 'بازکردن صفحه جایگزینی ناموفق بود.'); }
+}
 async function enterApp(data) {
   me = data.user; offset = data.now * 1000 - Date.now();
   localProcessingMode = data.local_processing_mode === true;
@@ -255,6 +272,7 @@ async function enterApp(data) {
   $('uname').textContent = me.username; $('avatar').textContent = me.username[0] || '?';
   setupUpload(); setupFilePickers(); setupColorEditor(); updateColorEditBadge();
   renderStatus(); await render(); poll();
+  await openTelegramPackDeepLink();
   clearInterval(tickTimer); tickTimer = setInterval(renderStatus, 20000);
   clearInterval(modeTimer); modeTimer = setInterval(() => refreshMe().catch((e) => console.warn('mode refresh failed', e)), 60000);
   clearInterval(retentionTimer);
@@ -405,25 +423,40 @@ async function showTelegramPackResult(d, job, botName, packId, initialState = nu
     current = state;
     const files = Array.isArray(state.files) ? state.files : [];
     const skipped = files.filter((f) => f.status === 'skipped');
-    const working = ['queued', 'processing'].includes(state.status);
+    const working = ['queued', 'processing', 'finalizing'].includes(state.status);
     const statusText = state.status === 'needs_replacement'
       ? 'هنوز پک ساخته نشده؛ فایل‌های ردشده را جایگزین کن.'
-      : state.status === 'done'
-        ? (skipped.length ? `پک ساخته شد؛ ${fa(state.done || 0)} فایل موفق و ${fa(skipped.length)} فایل ردشده.` : 'همه فایل‌ها با موفقیت در پک قرار گرفتند.')
-        : working ? (state.progress || 'ساخت پک در پس‌زمینه ادامه دارد…')
-          : state.status === 'failed' ? (state.error || 'ساخت پک با خطا متوقف شد.')
-            : (state.progress || 'وضعیت پک آماده بررسی است.');
+      : state.status === 'finalizing'
+        ? 'در حال حذف فایل‌های خراب و نهایی‌سازی پک…'
+        : state.status === 'finalized'
+          ? 'پک نهایی شد؛ فایل‌های خراب حذف شدند و دیگر امکان جایگزینی وجود ندارد.'
+          : state.status === 'done'
+            ? (skipped.length ? `پک ساخته شد؛ ${fa(state.done || 0)} فایل موفق و ${fa(skipped.length)} فایل ردشده.` : 'همه فایل‌ها با موفقیت در پک قرار گرفتند.')
+            : working ? (state.progress || 'ساخت پک در پس‌زمینه ادامه دارد…')
+              : state.status === 'failed' ? (state.error || 'ساخت پک با خطا متوقف شد.')
+                : (state.progress || 'وضعیت پک آماده بررسی است.');
     const linkHtml = state.link
       ? `<p>لینک پک:</p><a class="tg-pack-link" dir="ltr" href="${esc(state.link)}" target="_blank" rel="noopener noreferrer">${esc(state.link)}</a>`
       : '';
-    const skippedHtml = skipped.length ? `<section class="tg-replace-list">
-      <b>فایل‌های ردشده؛ برای هرکدام فایل TGS سالم انتخاب کن:</b>
-      ${skipped.map((f) => `<div class="tg-replace-row"><div><b dir="auto">${esc(f.name || `فایل ${Number(f.idx) + 1}`)}</b><small>${esc(f.error || 'تلگرام این فایل را نپذیرفت.')}</small></div><label class="tg-replace-picker">انتخاب فایل جایگزین<input type="file" accept=".tgs,application/gzip" data-replace-idx="${Number(f.idx)}" ${working ? "disabled" : ""}></label></div>`).join('')}
+    const canReplace = ['done', 'needs_replacement'].includes(state.status);
+    const skippedHtml = skipped.length && canReplace ? `<section class="tg-replace-list">
+      <b>فایل‌های ردشده؛ برای هرکدام فایل TGS سالم انتخاب و ارسال کن:</b>
+      ${skipped.map((f) => `<div class="tg-replace-row">
+        <div class="tg-replace-meta"><b dir="auto">${esc(f.name || `فایل ${Number(f.idx) + 1}`)}</b><small>${esc(f.error || 'تلگرام این فایل را نپذیرفت.')}</small></div>
+        <input type="file" accept=".tgs,application/gzip" data-replace-idx="${Number(f.idx)}" hidden>
+        <div class="tg-replace-controls">
+          <button type="button" class="sec" data-pick-replace="${Number(f.idx)}" ${working ? 'disabled' : ''}>انتخاب فایل</button>
+          <small class="tg-replace-selected" data-replace-selected="${Number(f.idx)}">فایلی انتخاب نشده</small>
+          <button type="button" class="main" data-upload-replace="${Number(f.idx)}" disabled>ارسال جایگزین</button>
+        </div>
+      </div>`).join('')}
     </section>` : '';
+    const replaceHint = skipped.length && state.status === 'done'
+      ? '<p class="mut">برای جایگزینی از دکمه‌های بالا استفاده کن. اگر نمی‌خواهی فایل‌ها را جایگزین کنی، دکمه «تکمیل پک بدون جایگزینی» را زیر پیام ربات در تلگرام بزن.</p>'
+      : '';
     result.innerHTML = `<div class="tg-pack-progress">${esc(statusText)}</div>${linkHtml}
-      <p class="mut">فایل‌های ردشده پک را متوقف نمی‌کنند. پس از انتخاب فایل جایگزین، ارسال آن در صف ادامه پیدا می‌کند.</p>
       ${working ? '<p class="mut">می‌توانی پنجره را ببندی؛ پردازش در سرور ادامه دارد. برای دیدن نتیجه دوباره «پک تلگرام» را باز کن.</p>' : ''}
-      ${skippedHtml}
+      ${replaceHint}${skippedHtml}
       ${state.status === 'failed' ? `<p class="err">${esc(state.error || 'خطای نامشخص')}</p>` : ''}`;
   };
   const loadState = async () => {
@@ -438,16 +471,30 @@ async function showTelegramPackResult(d, job, botName, packId, initialState = nu
     try { await loadState(); } catch (e) { toast(e.message); }
     finally { b.disabled = false; }
   };
-  result.addEventListener('change', async (event) => {
-    const input = event.target.closest('input[data-replace-idx]');
-    if (!input || !input.files?.[0]) return;
-    const file = input.files[0], idx = Number(input.dataset.replaceIdx);
-    const row = input.closest('.tg-replace-row');
+  result.addEventListener('click', async (event) => {
+    const pick = event.target.closest('button[data-pick-replace]');
+    if (pick) {
+      const idx = Number(pick.dataset.pickReplace);
+      const input = result.querySelector(`input[data-replace-idx="${idx}"]`);
+      if (input && !pick.disabled) input.click();
+      return;
+    }
+    const uploadButton = event.target.closest('button[data-upload-replace]');
+    if (!uploadButton) return;
+    const idx = Number(uploadButton.dataset.uploadReplace);
+    const input = result.querySelector(`input[data-replace-idx="${idx}"]`);
+    const file = input?.files?.[0];
+    const row = uploadButton.closest('.tg-replace-row');
     const showError = (message) => {
-      let note = row.querySelector('.tg-replace-error');
-      if (!note) { note = document.createElement('small'); note.className = 'tg-replace-error'; row.appendChild(note); }
-      note.textContent = message;
+      let note = row?.querySelector('.tg-replace-error');
+      if (!note && row) { note = document.createElement('small'); note.className = 'tg-replace-error'; row.appendChild(note); }
+      if (note) note.textContent = message;
     };
+    if (!input || !file) { toast('ابتدا فایل جایگزین را انتخاب کن.'); return; }
+    const pickButton = row.querySelector('[data-pick-replace]');
+    uploadButton.disabled = true;
+    if (pickButton) pickButton.disabled = true;
+    input.disabled = true;
     try {
       if (!/\.tgs$/i.test(file.name)) throw new Error('فایل جایگزین باید پسوند TGS داشته باشد.');
       let bytes = new Uint8Array(await file.arrayBuffer());
@@ -458,9 +505,8 @@ async function showTelegramPackResult(d, job, botName, packId, initialState = nu
         catch { throw new Error('فایل TGS خراب است یا ساختار JSON آن معتبر نیست.'); }
         if (!lot || lot.w !== 512 || lot.h !== 512) throw new Error('ابعاد فایل TGS باید ۵۱۲×۵۱۲ باشد.');
         if (lot.tgs !== 1) bytes = globalThis.pako.gzip(JSON.stringify({ ...lot, tgs: 1 }), { level: 9 });
-        if (bytes.byteLength > 65536) throw new Error('حجم فایل پس از اصلاح بیشتر از ۶۴ کیلوبایت شد.');
+        if (bytes.byteLength > 65536) throw new Error('فایل پس از اصلاح بیشتر از ۶۴ کیلوبایت شد.');
       } else if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) throw new Error('فایل TGS باید GZIP معتبر باشد.');
-      input.disabled = true;
       showError('در حال ارسال فایل جایگزین…');
       const upload = await api(`/api/telegram-packs/${packId}/replace?idx=${idx}&name=${encodeURIComponent(file.name)}`, {
         method: 'POST', body: bytes, headers: { 'content-type': 'application/octet-stream' }
@@ -471,18 +517,33 @@ async function showTelegramPackResult(d, job, botName, packId, initialState = nu
       for (let n = 0; n < 120; n++) {
         await wait(2000);
         state = await loadState();
-        if (['done', 'needs_replacement', 'failed'].includes(state.status)) break;
+        if (['done', 'needs_replacement', 'failed', 'finalized'].includes(state.status)) break;
       }
-      if (state && ['done', 'needs_replacement', 'failed'].includes(state.status)) {
-        toast(state.status === 'done' ? 'وضعیت پک به‌روزرسانی شد.' : state.status === 'needs_replacement' ? 'این فایل هنوز نیاز به جایگزینی دارد.' : 'پردازش پک با خطا متوقف شد.');
-      } else {
-        showError('پردازش در پس‌زمینه ادامه دارد؛ بعداً وضعیت را به‌روزرسانی کن.');
-      }
+      if (state && ['done', 'needs_replacement', 'failed', 'finalized'].includes(state.status)) {
+        toast(state.status === 'done'
+          ? (state.skipped_count ? 'جایگزینی پردازش شد؛ فایل‌های ردشده باقی‌مانده هم قابل جایگزینی هستند.' : 'جایگزینی با موفقیت انجام شد.')
+          : state.status === 'needs_replacement' ? 'این فایل هنوز نیاز به جایگزینی دارد.'
+            : state.status === 'finalized' ? 'این پک نهایی شده و دیگر قابل جایگزینی نیست.'
+              : 'پردازش پک با خطا متوقف شد.');
+      } else showError('پردازش در پس‌زمینه ادامه دارد؛ بعداً وضعیت را به‌روزرسانی کن.');
     } catch (error) {
-      input.disabled = false;
-      input.value = '';
+      if (input.isConnected) {
+        input.disabled = false;
+        uploadButton.disabled = false;
+        if (pickButton) pickButton.disabled = false;
+      }
       showError(error?.message || 'جایگزینی فایل ناموفق بود.');
     }
+  });
+  result.addEventListener('change', (event) => {
+    const input = event.target.closest('input[data-replace-idx]');
+    if (!input) return;
+    const idx = Number(input.dataset.replaceIdx);
+    const selected = result.querySelector(`[data-replace-selected="${idx}"]`);
+    const upload = result.querySelector(`[data-upload-replace="${idx}"]`);
+    const file = input.files?.[0];
+    if (selected) selected.textContent = file ? file.name : 'فایلی انتخاب نشده';
+    if (upload) upload.disabled = !file || ['queued', 'processing', 'finalizing', 'finalized'].includes(current?.status);
   });
 }
 async function telegramPackDialog(job, botName, existingPack = null) {
@@ -598,10 +659,10 @@ async function telegramPackDialog(job, botName, existingPack = null) {
         if (!state.ok) throw new Error(state.j?.error || 'دریافت وضعیت پردازش ناموفق بود.');
         finalState = state.j;
         progress.textContent = `${finalState.progress || 'در حال پردازش…'} · ${fa(finalState.done || 0)} از ${fa(finalState.total || entries.length)}`;
-        if (finalState.status === 'done') break;
+        if (['done', 'needs_replacement', 'finalized'].includes(finalState.status)) break;
         if (finalState.status === 'failed') throw new Error(finalState.error || 'ساخت پک ناموفق شد.');
       }
-      if (!finalState || !['done', 'needs_replacement'].includes(finalState.status)) {
+      if (!finalState || !['done', 'needs_replacement', 'finalized'].includes(finalState.status)) {
         progress.textContent = `${finalState?.progress || 'ساخت پک ادامه دارد…'} — پردازش در سرور ادامه دارد.`;
         notice.innerHTML = '<b>✓ می‌توانی از سایت بیرون بروی.</b> ساخت پک در پس‌زمینه ادامه دارد؛ ربات پس از پایان نتیجه را در تلگرام می‌فرستد.';
         await showTelegramPackResult(d, job, botName, packId, finalState || { status: 'queued', progress: 'پردازش در پس‌زمینه ادامه دارد.', files: [] });
@@ -610,7 +671,7 @@ async function telegramPackDialog(job, botName, existingPack = null) {
       window.removeEventListener('beforeunload', guard);
       closeBtnOk();
       await showTelegramPackResult(d, job, botName, packId, finalState);
-      if (finalState.status === 'done') {
+      if (finalState.status === 'done' || finalState.status === 'finalized') {
         toast(finalState.skipped_count ? `پک ساخته شد؛ ${fa(finalState.skipped_count)} فایل قابل جایگزینی است.` : 'پک تلگرام با موفقیت ساخته شد ✓');
       } else {
         toast('فایل‌ها رد شدند؛ از همین پنجره آن‌ها را جایگزین کن.');
@@ -668,7 +729,7 @@ $('jobs').addEventListener('click', async (e) => {
       const previous = await api(`/api/telegram-packs?source_job_id=${encodeURIComponent(j.id)}`);
       if (previous.ok && (
         Number(previous.j.skipped_count || 0) > 0 ||
-        ['queued', 'processing', 'needs_replacement'].includes(previous.j.status)
+        ['queued', 'processing', 'needs_replacement', 'finalized'].includes(previous.j.status)
       )) {
         telegramPackDialog(j, telegramPackBot, previous.j);
         return;

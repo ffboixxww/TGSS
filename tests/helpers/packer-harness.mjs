@@ -27,7 +27,7 @@ export const delays = [];
 const QUEUE = { send: async (b, o) => { queue.push(b); delays.push(o?.delaySeconds ?? 0); } };
 
 // ---------- Telegram mock (strict, mirrors Bot API rules) ----------
-export const tg = { uploads: new Map(), sets: new Map(), calls: [], messages: [], failNext: null, botToken: '123456789:AAFakeTokenFakeTokenFakeToken_xx', bot: 'EmojiPackBot', startedUsers: new Set(['555000111']) };
+export const tg = { uploads: new Map(), sets: new Map(), calls: [], messages: [], deletedMessages: [], callbackAnswers: [], webhookSecret: '', webhookUrl: '', failNext: null, botToken: '123456789:AAFakeTokenFakeTokenFakeToken_xx', bot: 'EmojiPackBot', startedUsers: new Set(['555000111']) };
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init = {}) => {
   const u = new URL(String(url));
@@ -46,7 +46,10 @@ globalThis.fetch = async (url, init = {}) => {
   switch (method) {
     case 'getMe': return reply({ ok: true, result: { id: 123456789, is_bot: true, username: tg.bot, first_name: 'x' } });
     case 'getChat': return tg.startedUsers.has(p.chat_id) ? reply({ ok: true, result: { id: Number(p.chat_id), type: 'private' } }) : bad('chat not found');
-    case 'sendMessage': tg.messages.push(p); return reply({ ok: true, result: {} });
+    case 'sendMessage': tg.messages.push(p); return reply({ ok: true, result: { message_id: tg.messages.length, chat: { id: Number(p.chat_id), type: 'private' } } });
+    case 'setWebhook': tg.webhookSecret = p.secret_token; tg.webhookUrl = p.url; return reply({ ok: true, result: true });
+    case 'answerCallbackQuery': tg.callbackAnswers.push(p); return reply({ ok: true, result: true });
+    case 'deleteMessage': tg.deletedMessages.push(p); return reply({ ok: true, result: true });
     case 'getStickerSet': { const s = tg.sets.get(p.name); return s ? reply({ ok: true, result: { name: p.name, stickers: s.stickers } }) : bad('STICKERSET_INVALID'); }
     case 'uploadStickerFile': {
       if (!tg.startedUsers.has(p.user_id)) return bad('user not found');
