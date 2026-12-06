@@ -39,3 +39,8 @@ export function parseTelegramPackName(value, botUsername) {
   if (name.length > 64) return { ok: false, error: 'نام پک پس از افزودن نام ربات بیش از ۶۴ نویسه می‌شود؛ نام کوتاه‌تری انتخاب کن.' };
   return { ok: true, name };
 }
+
+// Sanitise an uploaded TGS file name: keep the last path segment, drop control characters.
+export function cleanUploadName(value) {
+  return String(value ?? '').slice(0, 180).split(/[\\/]/).pop().replace(/[\u0000-\u001f]/g, '').trim();
+}

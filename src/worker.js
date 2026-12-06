@@ -1,4 +1,4 @@
-import { cleanTelegramId, parseTelegramPackName } from './telegram-pack-utils.js';
+import { cleanTelegramId, parseTelegramPackName, cleanUploadName } from './telegram-pack-utils.js';
 // Emoji Rebrander – Cloudflare Worker (free plan friendly).
 // Light work only: the heavy Lottie work happens in the user's browser.
 // This Worker: user accounts (time + pack quota), stores jobs, runs the slow AI call in a Queue consumer, manages API keys.
@@ -778,7 +778,7 @@ async function handle(req, env) {
       if (owned.status !== 'uploading') return json({ error: 'آپلود فایل‌ها بسته شده است.' }, 409);
       if (!(await rateLimit(env, 'tgpack:upload:' + u.id, 300, 3600))) return json({ error: 'تعداد آپلودها بیش از حد مجاز است.' }, 429);
       const idx = Number(new URL(req.url).searchParams.get('idx'));
-      const name = str(new URL(req.url).searchParams.get('name'), 180).split(/[\\/]/).pop().replace(/[\\u0000-\\u001f]/g, '').trim();
+      const name = cleanUploadName(new URL(req.url).searchParams.get('name'));
       // Content-Length is not guaranteed to be exposed for browser Fetch uploads.
       // Validate the actual streamed body size instead of rejecting a valid body as size=0.
       const declaredSize = req.headers.get('content-length');
@@ -1102,7 +1102,20 @@ async function handle(req, env) {
       if (stmts.length) await env.DB.batch(stmts);
       const savedPublicInfo = await publicInfo(env);
       if (b.telegram_pack_bot_token !== undefined && !savedPublicInfo.telegram_pack_bot) {
-        return json({ error: 'توکن اعتبارسنجی شد اما تنظیمات ربات در دیتابیس تأیید نشد؛ دوباره ذخیره کن.' }, 500);
+        // Report exactly which post-save check failed (never the token itself).
+        let reason = 'unknown';
+        try {
+          const encSaved = String(await getSetting(env, 'telegram_pack_bot_token_enc', '')).trim();
+          const userSaved = String(await getSetting(env, 'telegram_pack_bot_username', '')).trim();
+          if (!encSaved) reason = 'token_not_in_db';
+          else if (!/^[A-Za-z0-9_]{5,32}$/.test(userSaved)) reason = 'username_invalid_in_db';
+          else {
+            let plain;
+            try { plain = await decrypt(env, encSaved); } catch { reason = 'decrypt_failed_enc_key'; }
+            if (plain !== undefined) reason = isTelegramBotTokenFormat(plain) ? 'unknown' : 'decrypted_token_format_invalid';
+          }
+        } catch { reason = 'db_read_failed'; }
+        return json({ error: 'توکن اعتبارسنجی شد اما تنظیمات ربات در دیتابیس تأیید نشد؛ دوباره ذخیره کن.', reason }, 500);
       }
       return json({ ok: true, ...savedPublicInfo, local_processing_mode: (await getSetting(env, 'local_processing_mode', '0')) === '1' });
     }
