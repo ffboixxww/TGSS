@@ -24,7 +24,19 @@ const DB = {
 // ---------- queue mock ----------
 const queue = [];
 export const delays = [];
-const QUEUE = { send: async (b, o) => { queue.push(b); delays.push(o?.delaySeconds ?? 0); } };
+let failNextQueue = false;
+export function failNextQueueSend() { failNextQueue = true; }
+const QUEUE = { send: async (b, o) => {
+  delays.push(o?.delaySeconds ?? 0);
+  if (failNextQueue) { failNextQueue = false; throw new Error('mock queue unavailable'); }
+  queue.push(b);
+} };
+export async function markQueueMessageDue(body) {
+  if (body?.kind === 'tgpack' && body.id) {
+    await DB.prepare("UPDATE tg_pack_jobs SET updated_at=MIN(updated_at,?) WHERE id=? AND status='queued'")
+      .bind(Math.floor(Date.now() / 1000), body.id).run();
+  }
+}
 
 // ---------- Telegram mock (strict, mirrors Bot API rules) ----------
 export const tg = { uploads: new Map(), sets: new Map(), calls: [], messages: [], failNext: null, botToken: '123456789:AAFakeTokenFakeTokenFakeToken_xx', bot: 'EmojiPackBot', startedUsers: new Set(['555000111']) };
@@ -96,12 +108,13 @@ export async function drainQueue(max = 1000) {
   let steps = 0;
   while (queue.length && steps++ < max) {
     const body = queue.shift(); let acked = false, retried = false;
-    await worker.queue({ messages: [{ body, ack() { acked = true; }, retry() { retried = true; queue.push(body); } }] }, env);
+    await markQueueMessageDue(body);
+    await worker.queue({ messages: [{ body, ack() { acked = true; }, retry(opts = {}) { retried = true; delays.push(opts?.delaySeconds ?? 0); queue.push(body); } }] }, env);
     if (retried) { tg.retries = (tg.retries || 0) + 1; if (tg.retries > 20) break; }
   }
   return steps;
 }
-export const makeTgs = (i) => zlib.gzipSync(Buffer.from(JSON.stringify({ v: '5.5.2', fr: 60, ip: 0, op: 180, w: 512, h: 512, layers: [], i })));
+export const makeTgs = (i) => zlib.gzipSync(Buffer.from(JSON.stringify({ v: '5.5.2', tgs: 1, fr: 60, ip: 0, op: 180, w: 512, h: 512, layers: [], i })));
 export const worker_ = worker;
 export const sql = sqlite;
 export { queue };

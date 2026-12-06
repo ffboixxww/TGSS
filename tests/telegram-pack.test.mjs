@@ -7,7 +7,9 @@ test('normalizes Persian and Arabic digits for Telegram user IDs', () => {
   assert.equal(cleanTelegramId('١٢٣٤٥٦٧٨٩'), '123456789');
   assert.equal(cleanTelegramId('12345abc'), '');
   assert.equal(cleanTelegramId('1234'), '');
-  assert.equal(cleanTelegramId('1234567890123456'), '');
+  assert.equal(cleanTelegramId('1234567890123456'), '1234567890123456');
+  assert.equal(cleanTelegramId('12345678901234567'), '');
+  assert.equal(cleanTelegramId('۰۱۲۳۴۵۶۷۸۹'), '');
 });
 
 test('accepts Telegram emoji pack links and appends the configured bot suffix', () => {
@@ -33,4 +35,12 @@ test('rejects invalid bot usernames and malformed Telegram deep links', () => {
   assert.equal(parseTelegramPackName('tg://addemoji', 'MyPackBot').ok, false);
   assert.equal(parseTelegramPackName('https://t.me/not-addemoji/MyPack', 'MyPackBot').ok, false);
   assert.equal(parseTelegramPackName('https://t.me/addemoji/', 'MyPackBot').ok, false);
+});
+
+test('requires HTTPS official Telegram links and rejects deceptive deep links', () => {
+  assert.equal(parseTelegramPackName('http://t.me/addemoji/Pack', 'MyPackBot').ok, false);
+  assert.equal(parseTelegramPackName('https://evil@t.me/addemoji/Pack', 'MyPackBot').ok, false);
+  assert.equal(parseTelegramPackName('https://t.me:444/addemoji/Pack', 'MyPackBot').ok, false);
+  assert.equal(parseTelegramPackName('tg://evil?set=Pack', 'MyPackBot').ok, false);
+  assert.equal(parseTelegramPackName('tg://addemoji?set=Pack', 'MyPackBot').ok, true);
 });

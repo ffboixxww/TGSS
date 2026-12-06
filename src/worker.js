@@ -498,6 +498,121 @@ async function readJson(req, maxBytes) {
   if (!j || typeof j !== 'object' || Array.isArray(j)) throw bad('JSON object expected', 400);
   return j;
 }
+
+async function readBytesLimited(req, maxBytes) {
+  const declared = req.headers.get('content-length');
+  if (declared !== null && (!/^[0-9]+$/.test(declared) || Number(declared) > maxBytes)) {
+    throw Object.assign(new Error('هر فایل TGS باید حداکثر ۶۴ کیلوبایت باشد.'), { status: 413 });
+  }
+  const reader = req.body?.getReader();
+  if (!reader) throw Object.assign(new Error('فایل خالی است.'), { status: 400 });
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        throw Object.assign(new Error('هر فایل TGS باید حداکثر ۶۴ کیلوبایت باشد.'), { status: 413 });
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.byteLength; }
+  return out;
+}
+
+// Validate compressed TGS on the server too: browser-side checks are not a trust boundary.
+async function validateTelegramTgs(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < 18 ||
+      bytes[0] !== 0x1f || bytes[1] !== 0x8b) {
+    return { ok: false, error: 'فایل TGS معتبر نیست؛ داده باید GZIP باشد.' };
+  }
+  if (typeof DecompressionStream !== 'function') {
+    return { ok: false, error: 'اعتبارسنجی TGS در این محیط در دسترس نیست؛ بعداً دوباره تلاش کن.' };
+  }
+  let reader;
+  try {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    reader = stream.getReader();
+    const chunks = [];
+    let total = 0;
+    const maxExpanded = 4 * 1024 * 1024;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxExpanded) {
+        try { await reader.cancel(); } catch {}
+        return { ok: false, error: 'حجم بازشده فایل TGS بیش از حد مجاز است.' };
+      }
+      chunks.push(value);
+    }
+    const expanded = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { expanded.set(chunk, offset); offset += chunk.byteLength; }
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(expanded);
+    const doc = JSON.parse(text);
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+      return { ok: false, error: 'ساختار JSON فایل TGS معتبر نیست.' };
+    }
+    if (doc.tgs !== 1) return { ok: false, error: 'فایل TGS باید نشانگر tgs:1 داشته باشد.' };
+    if (doc.w !== 512 || doc.h !== 512) return { ok: false, error: 'ابعاد فایل TGS باید دقیقاً ۵۱۲×۵۱۲ باشد.' };
+    const fr = Number(doc.fr), ip = Number(doc.ip), op = Number(doc.op);
+    if (!Number.isFinite(fr) || fr <= 0 || fr > 60 ||
+        !Number.isFinite(ip) || !Number.isFinite(op) || op <= ip ||
+        (op - ip) > 180 || ((op - ip) / fr) > 3.01) {
+      return { ok: false, error: 'مدت یا نرخ فریم فایل TGS با محدودیت تلگرام سازگار نیست (حداکثر ۳ ثانیه و ۶۰ فریم در ثانیه).' };
+    }
+    if (!Array.isArray(doc.layers) || doc.layers.length > 2000 || (doc.assets && (!Array.isArray(doc.assets) || doc.assets.length > 2000))) {
+      return { ok: false, error: 'ساختار لایه‌های فایل TGS معتبر نیست.' };
+    }
+    if (Array.isArray(doc.assets) && doc.assets.some((asset) => asset && typeof asset === 'object' &&
+        !Array.isArray(asset) && (String(asset.p || '').trim() || String(asset.u || '').trim()))) {
+      return { ok: false, error: 'فایل TGS شامل منبع تصویر پشتیبانی‌نشده است.' };
+    }
+    const hasImageLayer = (layers) => Array.isArray(layers) && layers.some((layer) => layer && typeof layer === 'object' && Number(layer.ty) === 2);
+    if (hasImageLayer(doc.layers) || (Array.isArray(doc.assets) && doc.assets.some((asset) => hasImageLayer(asset?.layers)))) {
+      return { ok: false, error: 'فایل TGS شامل لایه تصویر پشتیبانی‌نشده است.' };
+    }
+    let nodes = 0;
+    const stack = [{ value: doc, depth: 0 }];
+    while (stack.length) {
+      const { value, depth } = stack.pop();
+      if (!value || typeof value !== 'object') continue;
+      if (depth > 80) return { ok: false, error: 'عمق ساختار فایل TGS بیش از حد مجاز است.' };
+      if (Array.isArray(value)) {
+        if (value.length > 100000) return { ok: false, error: 'آرایه فایل TGS بیش از حد مجاز است.' };
+        for (const child of value) {
+          if (++nodes > 250000) return { ok: false, error: 'تعداد اجزای فایل TGS بیش از حد مجاز است.' };
+          if (child && typeof child === 'object') stack.push({ value: child, depth: depth + 1 });
+        }
+      } else {
+        for (const [key, child] of Object.entries(value)) {
+          if (key === '__proto__' || key === 'prototype' || key === 'constructor') {
+            return { ok: false, error: 'فایل TGS شامل کلید ناامن است.' };
+          }
+          if (key === 'x' && typeof child === 'string' && child.trim()) {
+            return { ok: false, error: 'عبارت اجرایی در فایل TGS پشتیبانی نمی‌شود.' };
+          }
+          if (++nodes > 250000) return { ok: false, error: 'تعداد اجزای فایل TGS بیش از حد مجاز است.' };
+          if (child && typeof child === 'object') stack.push({ value: child, depth: depth + 1 });
+        }
+      }
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'فایل TGS خراب است؛ GZIP یا JSON آن قابل خواندن نیست.' };
+  } finally {
+    try { reader?.releaseLock(); } catch {}
+  }
+}
 const str = (v, n) => String(v ?? '').slice(0, n);
 const GATED = [/^\/app\.js$/, /^\/lib\//, /^\/vendor\//];
 
@@ -508,7 +623,7 @@ function isTelegramBotTokenFormat(token) {
   return /^[0-9]{5,}:[A-Za-z0-9_-]{20,}$/.test(String(token ?? '').trim());
 }
 // Identifies the code that is really deployed (shown in the admin panel and GET /api/admin/settings).
-const BUILD_ID = 'tgpack-2026-12-06.8';
+const BUILD_ID = 'tgpack-2026-12-06.9';
 const BOT_USERNAME_RE = /^[A-Za-z0-9_]{5,32}$/;
 // Single source of truth for "is the pack bot configured?". Offline only (no Telegram call):
 // encrypted token row exists, ENC_KEY decrypts it, the token format is valid, username is valid.
@@ -561,7 +676,11 @@ async function notifyPackDone(env, token, job) {
       text: `✅ پک ایموجی شما ساخته شد:\n${link}`,
       disable_web_page_preview: 'false',
     }));
-  } catch (e) { console.log('pack link notify failed', String(e?.message || e).slice(0, 120)); }
+    return true;
+  } catch (e) {
+    console.log('pack link notify failed', String(e?.message || e).slice(0, 120));
+    return false;
+  }
 }
 // Best-effort: tell the user in Telegram that the pack failed and why. Never throws, never includes the token.
 async function notifyPackFailed(env, token, job, reason) {
@@ -583,17 +702,24 @@ function packFileBytes(data) {
 // Telegram asked us to slow down (429): wait exactly as long as it says, then continue with a slower pace for the rest of the pack.
 // updated_at is pushed into the future so the 5-minute cron does not re-queue the job early and trigger another flood wait.
 async function floodRequeue(env, id, e) {
-  const wait = Math.min(Math.max(Number(e.retryAfter || 5) + 1, 2), 600);
+  const retry = Number(e.retryAfter);
+  // Never retry earlier than Telegram's retry_after. Cloudflare Queue delays cap at 24h;
+  // if Telegram asks for longer, the future updated_at plus Cron recovery handles the remainder.
+  const wait = Number.isFinite(retry) && retry >= 1
+    ? Math.min(Math.floor(retry) + 1, 7 * 86400)
+    : 6;
+  const queueDelay = Math.min(wait, 86400);
+  const nextAt = now() + wait;
   await env.DB.prepare("UPDATE tg_pack_jobs SET pace=MIN(COALESCE(pace,4)+2,20),status='queued',progress=?,updated_at=? WHERE id=?")
-    .bind(`تلگرام برای رعایت محدودیت زمانی ${wait} ثانیه صبر می‌خواهد؛ خودکار ادامه می‌دهیم…`, now() + wait, id).run();
-  await env.QUEUE.send({ kind: 'tgpack', id }, { delaySeconds: wait });
+    .bind(`تلگرام برای رعایت محدودیت زمانی ${wait} ثانیه صبر می‌خواهد؛ خودکار ادامه می‌دهیم…`, nextAt, id).run();
+  await env.QUEUE.send({ kind: 'tgpack', id }, { delaySeconds: queueDelay });
 }
 async function processTelegramPack(env, id) {
   const job = await getPackJob(env, id);
   if (!job || !['queued', 'processing'].includes(job.status)) return;
   const t = now();
-  const claim = await env.DB.prepare("UPDATE tg_pack_jobs SET status='processing', progress=?, updated_at=? WHERE id=? AND (status='queued' OR (status='processing' AND updated_at<?))")
-    .bind('در حال اتصال به تلگرام…', t, id, t - 90).run();
+  const claim = await env.DB.prepare("UPDATE tg_pack_jobs SET status='processing', progress=?, updated_at=? WHERE id=? AND ((status='queued' AND updated_at<=?) OR (status='processing' AND updated_at<?))")
+    .bind('در حال اتصال به تلگرام…', t, id, t, t - 90).run();
   if (!claim.meta?.changes) return;
   let token;
   try { token = await decrypt(env, job.token_enc); }
@@ -606,7 +732,8 @@ async function processTelegramPack(env, id) {
     if (!left) {
       await env.DB.prepare("UPDATE tg_pack_jobs SET status='done',progress='تمام فایل‌ها در پک تلگرام قرار گرفتند',updated_at=? WHERE id=?").bind(now(), id).run();
       await env.DB.prepare('UPDATE tg_pack_files SET data=NULL WHERE pack_id=?').bind(id).run();
-      await notifyPackDone(env, token, job);
+      const notified = await notifyPackDone(env, token, job);
+      if (!notified) await env.DB.prepare("UPDATE tg_pack_jobs SET progress='پک ساخته شد؛ پیام تلگرام ارسال نشد. لینک را از سایت بردار.' WHERE id=?").bind(id).run();
     } else {
       await env.DB.prepare("UPDATE tg_pack_jobs SET status='failed',error='برخی فایل‌ها در دسترس نیستند.',updated_at=? WHERE id=?").bind(now(), id).run();
       await notifyPackFailed(env, token, job, 'برخی فایل‌ها در دسترس نیستند.');
@@ -625,18 +752,23 @@ async function processTelegramPack(env, id) {
     const set = await tgPackCall(env, token, 'getStickerSet', new URLSearchParams({ name: job.pack_name }));
     existingCount = Number(set.stickers?.length || 0);
   } catch (e) {
-    if (!/STICKERSET_INVALID|stickerset not found|not found/i.test(e.message)) {
-      if (e.retryAfter || e.network) {
-        if (e.retryAfter) { await floodRequeue(env, id, e); return; }
-        await env.DB.prepare("UPDATE tg_pack_jobs SET status='queued',progress=?,updated_at=? WHERE id=?")
-          .bind('ارتباط با تلگرام موقتاً قطع شد؛ تلاش مجدد انجام می‌شود.', now(), id).run();
-        throw e;
-      }
-      // getStickerSet is expected to fail before the first sticker creates the set.
-      if (Number(job.done) > 0) {
-        await env.DB.prepare("UPDATE tg_pack_jobs SET status='queued',updated_at=? WHERE id=?").bind(now(), id).run();
-        throw e;
-      }
+    if (e.retryAfter || e.network) {
+      if (e.retryAfter) { await floodRequeue(env, id, e); return; }
+      await env.DB.prepare("UPDATE tg_pack_jobs SET status='queued',progress=?,updated_at=? WHERE id=?")
+        .bind('ارتباط با تلگرام موقتاً قطع شد؛ تلاش مجدد انجام می‌شود.', now(), id).run();
+      throw e;
+    }
+    const expectedMissing = /STICKERSET_INVALID|stickerset not found|not found/i.test(String(e.message || ''));
+    // "not found" is expected only before the first sticker. Once created, a missing set
+    // means the set was deleted or became inaccessible; do not loop forever for 3 hours.
+    if (!expectedMissing || Number(job.done) > 0) {
+      const reason = Number(job.done) > 0
+        ? 'پک قبلی در تلگرام پیدا نشد یا حذف شده است؛ ساخت متوقف شد.'
+        : `تلگرام نتوانست وضعیت پک را بررسی کند: ${String(e.message || 'خطای ناشناخته').slice(0, 220)}`;
+      await env.DB.prepare("UPDATE tg_pack_jobs SET status='failed',error=?,updated_at=? WHERE id=?")
+        .bind(reason, now(), id).run();
+      await notifyPackFailed(env, token, job, reason);
+      return;
     }
   }
 
@@ -646,10 +778,14 @@ async function processTelegramPack(env, id) {
         .bind(id, Number(job.inflight_idx)).run();
       const recoveredDone = Number(job.done) + 1;
       const recoveredFinal = recoveredDone >= Number(job.total);
+      const nextAt = recoveredFinal ? now() : now() + pace;
       await env.DB.prepare("UPDATE tg_pack_jobs SET done=?,inflight_idx=NULL,inflight_count=NULL,status=?,progress=?,updated_at=? WHERE id=?")
-        .bind(recoveredDone, recoveredFinal ? 'done' : 'queued', recoveredFinal ? 'تمام فایل‌ها در پک تلگرام قرار گرفتند' : `آپلود ${recoveredDone} از ${job.total}`, now(), id).run();
-      if (recoveredFinal) { await env.DB.prepare('UPDATE tg_pack_files SET data=NULL WHERE pack_id=?').bind(id).run(); await notifyPackDone(env, token, job); }
-      else await env.QUEUE.send({ kind: 'tgpack', id }, { delaySeconds: pace });
+        .bind(recoveredDone, recoveredFinal ? 'done' : 'queued', recoveredFinal ? 'تمام فایل‌ها در پک تلگرام قرار گرفتند' : `آپلود ${recoveredDone} از ${job.total}`, nextAt, id).run();
+      if (recoveredFinal) {
+        await env.DB.prepare('UPDATE tg_pack_files SET data=NULL WHERE pack_id=?').bind(id).run();
+        const notified = await notifyPackDone(env, token, job);
+        if (!notified) await env.DB.prepare("UPDATE tg_pack_jobs SET progress='پک ساخته شد؛ پیام تلگرام ارسال نشد. لینک را از سایت بردار.' WHERE id=?").bind(id).run();
+      } else await env.QUEUE.send({ kind: 'tgpack', id }, { delaySeconds: pace });
       return;
     }
     await env.DB.prepare("UPDATE tg_pack_jobs SET inflight_idx=NULL,inflight_count=NULL WHERE id=?").bind(id).run();
@@ -709,10 +845,13 @@ async function processTelegramPack(env, id) {
     .bind(id, pending.idx).run();
   const newDone = done + 1;
   const final = newDone >= Number(job.total);
+  const nextAt = final ? now() : now() + pace;
   await env.DB.prepare("UPDATE tg_pack_jobs SET done=?,inflight_idx=NULL,inflight_count=NULL,status=?,progress=?,updated_at=? WHERE id=?")
-    .bind(newDone, final ? 'done' : 'queued', final ? 'تمام فایل‌ها در پک تلگرام قرار گرفتند' : `آپلود ${newDone} از ${job.total}`, now(), id).run();
-  if (final) await notifyPackDone(env, token, job);
-  else await env.QUEUE.send({ kind: 'tgpack', id }, { delaySeconds: pace });
+    .bind(newDone, final ? 'done' : 'queued', final ? 'تمام فایل‌ها در پک تلگرام قرار گرفتند' : `آپلود ${newDone} از ${job.total}`, nextAt, id).run();
+  if (final) {
+    const notified = await notifyPackDone(env, token, job);
+    if (!notified) await env.DB.prepare("UPDATE tg_pack_jobs SET progress='پک ساخته شد؛ پیام تلگرام ارسال نشد. لینک را از سایت بردار.' WHERE id=?").bind(id).run();
+  } else await env.QUEUE.send({ kind: 'tgpack', id }, { delaySeconds: pace });
 }
 
 const AUTH_ERR = () => json({ error: 'ابتدا وارد شو', code: 'auth' }, 401);
@@ -803,7 +942,6 @@ async function handle(req, env) {
     const u = await getUser(req, env);
     if (!u) return AUTH_ERR();
     if (userStatus(u, now()) !== 'active') return json({ error: STATUS_MSG[userStatus(u, now())] || 'حساب فعال نیست' }, 403);
-    if (!(await rateLimit(env, 'tgpack:create:' + u.id, 20, 3600))) return json({ error: 'تعداد درخواست ساخت پک زیاد است؛ کمی بعد دوباره تلاش کن.' }, 429);
     const botTokenEnc = await getSetting(env, 'telegram_pack_bot_token_enc', '');
     const botUsername = String(await getSetting(env, 'telegram_pack_bot_username', '')).trim();
     if (!botTokenEnc || !/^[A-Za-z0-9_]{5,32}$/.test(botUsername)) return json({ error: 'ربات پک‌ساز هنوز توسط مدیر تنظیم نشده است.' }, 503);
@@ -811,12 +949,13 @@ async function handle(req, env) {
     const telegramUid = cleanTelegramId(b.telegram_uid);
     if (!telegramUid) return json({ error: 'آیدی عددی تلگرام باید فقط شامل ۵ تا ۱۵ رقم باشد.' }, 400);
     const title = str(b.title, 64).trim();
-    if (!title || [...title].length > 64) return json({ error: 'عنوان پک باید بین ۱ تا ۶۴ نویسه باشد.' }, 400);
+    if (!title || [...title].length > 64 || /[\u0000-\u001f\u007f]/.test(title)) return json({ error: 'عنوان پک باید بین ۱ تا ۶۴ نویسه و بدون نویسه کنترلی باشد.' }, 400);
     const parsed = parseTelegramPackName(b.pack_link, botUsername);
     if (!parsed.ok) return json({ error: parsed.error }, 400);
     const sourceId = str(b.source_job_id, 32);
     const source = await env.DB.prepare("SELECT id FROM jobs WHERE id=? AND user_id=? AND status='plan_ready' AND counted=1").bind(sourceId, u.id).first();
     if (!source) return json({ error: 'پک خروجی پیدا نشد یا متعلق به حساب شما نیست.' }, 404);
+    if (!(await rateLimit(env, 'tgpack:create:' + u.id, 20, 3600))) return json({ error: 'تعداد درخواست ساخت پک زیاد است؛ کمی بعد دوباره تلاش کن.' }, 429);
     let token;
     try { token = await decrypt(env, botTokenEnc); } catch { return json({ error: 'کلید ENC_KEY با توکن ذخیره‌شده سازگار نیست؛ مدیر باید توکن ربات را دوباره ثبت کند.' }, 503); }
     try {
@@ -825,10 +964,13 @@ async function handle(req, env) {
       const chat = await tgPackCall(env, token, 'getChat', new URLSearchParams({ chat_id: telegramUid }));
       if (chat?.type !== 'private') return json({ error: 'این آیدی یک گفت‌وگوی خصوصی معتبر با ربات نیست؛ ابتدا ربات پک‌ساز را Start کن و دوباره تلاش کن.' }, 400);
     } catch (e) {
-      if (String(e?.message || '').includes('chat not found') || String(e?.message || '').includes('CHAT_NOT_FOUND')) {
+      const message = String(e?.message || '');
+      if (/chat not found|CHAT_NOT_FOUND/i.test(message)) {
         return json({ error: 'ربات هنوز به این حساب دسترسی ندارد؛ ابتدا روی لینک ربات پک‌ساز بزن و Start را انتخاب کن، سپس آیدی عددی را دوباره وارد کن.' }, 400);
       }
-      return json({ error: 'توکن ربات معتبر نیست، کاربر ربات را Start نکرده یا تلگرام در دسترس نیست؛ تنظیمات را بررسی کن.' }, 503);
+      if (e?.network) return json({ error: 'ارتباط با تلگرام برقرار نشد؛ چند دقیقه بعد دوباره تلاش کن.' }, 503);
+      if (e?.telegramCode === 401) return json({ error: 'توکن ربات دیگر توسط تلگرام پذیرفته نمی‌شود؛ مدیر باید توکن را در پنل مدیریت بررسی کند.' }, 503);
+      return json({ error: `تلگرام درخواست را نپذیرفت: ${message.slice(0, 180) || 'خطای نامشخص'}` }, 400);
     }
     const id = uid(), t = now();
     await env.DB.prepare(`INSERT INTO tg_pack_jobs
@@ -843,29 +985,40 @@ async function handle(req, env) {
     const id = tgPackIdMatch[1], action = tgPackIdMatch[2];
     const owned = await getPackJob(env, id);
     if (!owned || owned.user_id !== u.id) return json({ error: 'درخواست پیدا نشد' }, 404);
+    if (!action && m === 'DELETE') {
+      const cancelled = await env.DB.prepare("UPDATE tg_pack_jobs SET status='cancelled',error='آپلود توسط کاربر لغو شد.',updated_at=? WHERE id=? AND user_id=? AND status='uploading'")
+        .bind(now(), id, u.id).run();
+      if (!cancelled.meta?.changes) return json({ error: 'فقط درخواست در حال آپلود قابل لغو است؛ پردازش تلگرام قبلاً شروع شده.' }, 409);
+      // Delete file bytes immediately. Keep the small cancelled job record for retention/diagnostics.
+      await env.DB.prepare('DELETE FROM tg_pack_files WHERE pack_id=? AND user_id=?').bind(id, u.id).run();
+      return json({ ok: true, status: 'cancelled' });
+    }
     if (!action && m === 'GET') {
       const { results } = await env.DB.prepare('SELECT idx,name,size,status,error FROM tg_pack_files WHERE pack_id=? AND user_id=? ORDER BY idx').bind(id, u.id).all();
       return json({ id, status: owned.status, progress: owned.progress, error: owned.error, total: owned.total, done: owned.done, pack_name: owned.pack_name, link: owned.status === 'done' ? `https://t.me/addemoji/${owned.pack_name}` : '', files: results || [] });
     }
     if (action === 'files' && m === 'POST') {
       if (owned.status !== 'uploading') return json({ error: 'آپلود فایل‌ها بسته شده است.' }, 409);
-      if (!(await rateLimit(env, 'tgpack:upload:' + u.id, 1200, 3600))) return json({ error: 'تعداد آپلودها بیش از حد مجاز است.' }, 429);
       const idx = Number(new URL(req.url).searchParams.get('idx'));
       const name = cleanUploadName(new URL(req.url).searchParams.get('name'));
-      // Content-Length is not guaranteed to be exposed for browser Fetch uploads.
-      // Validate the actual streamed body size instead of rejecting a valid body as size=0.
-      const declaredSize = req.headers.get('content-length');
-      if (declaredSize !== null && (!/^\d+$/.test(declaredSize) || Number(declaredSize) > 65536)) {
-        return json({ error: 'هر فایل TGS باید حداکثر ۶۴ کیلوبایت باشد.' }, 413);
-      }
       if (!Number.isInteger(idx) || idx < 0 || idx >= 200 || !/\.tgs$/i.test(name)) return json({ error: 'نام یا شماره فایل معتبر نیست.' }, 400);
-      const bytes = await req.arrayBuffer();
-      if (bytes.byteLength < 2 || bytes.byteLength > 65536) return json({ error: 'حجم فایل TGS معتبر نیست.' }, 413);
-      const u8 = new Uint8Array(bytes);
-      if (u8[0] !== 0x1f || u8[1] !== 0x8b) return json({ error: 'فایل TGS معتبر نیست (GZIP نیست).' }, 400);
-      await env.DB.prepare(`INSERT INTO tg_pack_files (id,pack_id,user_id,idx,name,size,data,status)
-        VALUES(?,?,?,?,?,?,?,'pending') ON CONFLICT(pack_id,idx) DO UPDATE SET name=excluded.name,size=excluded.size,data=excluded.data,status='pending',error=''`)
-        .bind(uid(), id, u.id, idx, name, bytes.byteLength, b64(bytes)).run();
+      let u8;
+      try { u8 = await readBytesLimited(req, 65536); }
+      catch (e) { return json({ error: e.message || 'خواندن فایل ناموفق بود.' }, e.status || 400); }
+      if (u8.byteLength < 18 || u8.byteLength > 65536) return json({ error: 'حجم فایل TGS معتبر نیست.' }, 413);
+      const validation = await validateTelegramTgs(u8);
+      if (!validation.ok) return json({ error: validation.error }, 400);
+      if (!(await rateLimit(env, 'tgpack:upload:' + u.id, 1200, 3600))) return json({ error: 'تعداد آپلودها بیش از حد مجاز است.' }, 429);
+      // The job may have moved to queued while the streamed body was being read.
+      // Gate the INSERT/UPSERT itself on the current DB state to prevent late files
+      // from being appended after /start has frozen the manifest.
+      const stored = await env.DB.prepare(`INSERT INTO tg_pack_files (id,pack_id,user_id,idx,name,size,data,status)
+        SELECT ?,?,?,?,?,?,?, 'pending'
+        WHERE EXISTS (SELECT 1 FROM tg_pack_jobs WHERE id=? AND user_id=? AND status='uploading')
+        ON CONFLICT(pack_id,idx) DO UPDATE SET name=excluded.name,size=excluded.size,data=excluded.data,status='pending',error=''
+        WHERE EXISTS (SELECT 1 FROM tg_pack_jobs WHERE id=? AND user_id=? AND status='uploading')`)
+        .bind(uid(), id, u.id, idx, name, u8.byteLength, b64(u8), id, u.id, id, u.id).run();
+      if (!stored.meta?.changes) return json({ error: 'آپلود فایل‌ها بسته شده است؛ درخواست ساخت قبلاً شروع شده.' }, 409);
       return json({ ok: true });
     }
     if (action === 'start' && m === 'POST') {
@@ -875,10 +1028,18 @@ async function handle(req, env) {
       if (count < 1 || count > 200 || Number(fileStats?.lo) !== 0 || Number(fileStats?.hi) !== count - 1) return json({ error: 'تعداد یا ترتیب فایل‌های TGS معتبر نیست؛ همه فایل‌ها را دوباره بارگذاری کن.' }, 400);
       const gap = await env.DB.prepare('SELECT COUNT(*) AS n FROM tg_pack_files WHERE pack_id=? AND user_id=? AND status!=?').bind(id, u.id, 'pending').first();
       if (Number(gap?.n || 0)) return json({ error: 'وضعیت فایل‌های آپلودشده معتبر نیست.' }, 400);
-      await env.DB.prepare("UPDATE tg_pack_jobs SET status='queued',total=?,progress='در صف ارسال به تلگرام',updated_at=? WHERE id=? AND user_id=?")
-        .bind(count, now(), id, u.id).run();
+      const startedAt = now();
+      const transition = await env.DB.prepare("UPDATE tg_pack_jobs SET status='queued',total=?,progress='در صف ارسال به تلگرام',updated_at=? WHERE id=? AND user_id=? AND status='uploading'")
+        .bind(count, startedAt, id, u.id).run();
+      if (!transition.meta?.changes) return json({ error: 'این درخواست قبلاً شروع شده است.' }, 409);
       try { await env.QUEUE.send({ kind: 'tgpack', id }); }
-      catch { await env.DB.prepare("UPDATE tg_pack_jobs SET status='uploading',updated_at=? WHERE id=?").bind(now(), id).run(); return json({ error: 'صف پردازش در دسترس نیست؛ دوباره تلاش کن.' }, 503); }
+      catch {
+        // Keep the durable queued state. Cron will recover it; reverting to uploading could
+        // strand a job if Queue accepted the message but its response was lost.
+        await env.DB.prepare("UPDATE tg_pack_jobs SET updated_at=? WHERE id=? AND status='queued'")
+          .bind(now() - 181, id).run();
+        return json({ ok: true, total: count, queue_pending: true, message: 'درخواست ثبت شد؛ صف پردازش به‌صورت خودکار آن را دریافت می‌کند.' }, 202);
+      }
       return json({ ok: true, total: count });
     }
   }
@@ -1333,7 +1494,22 @@ export default {
     await ensureSchema(env);
     for (const msg of batch.messages) {
       try { if (msg.body?.kind === 'tgpack') await processTelegramPack(env, msg.body.id); else await runJob(env, msg.body.id); msg.ack(); }
-      catch (e) { console.log('job error', e.message); if (msg.body?.kind === 'tgpack') msg.retry({ delaySeconds: 5 }); else msg.retry(); }
+      catch (e) {
+        console.log('job error', e.message);
+        if (msg.body?.kind === 'tgpack') {
+          let delaySeconds = 5;
+          try {
+            const p = await getPackJob(env, msg.body.id);
+            const t = now();
+            if (p?.status === 'queued' && Number(p.updated_at) > t) {
+              delaySeconds = Math.max(5, Math.ceil(Number(p.updated_at) - t));
+            } else if (p?.status === 'processing') {
+              delaySeconds = Math.max(5, Number(p.updated_at) + 91 - t);
+            }
+          } catch {}
+          msg.retry({ delaySeconds: Math.min(Math.max(5, delaySeconds), 86400) });
+        } else msg.retry();
+      }
     }
   },
   async scheduled(_evt, env) {
@@ -1373,7 +1549,7 @@ export default {
     // Retention: a finished/failed pack job (and any file rows) is removed 24h after it FINISHED (updated_at),
     // not after it was created. Unfinished uploads expire 24h after creation; queued/processing jobs are never
     // deleted mid-run (hard cap: 7 days).
-    const TG_GONE = "(status IN ('done','failed') AND updated_at<?) OR (status='uploading' AND created_at<?) OR created_at<?";
+    const TG_GONE = "(status IN ('done','failed','cancelled') AND updated_at<?) OR (status='uploading' AND created_at<?) OR created_at<?";
     await env.DB.prepare(`DELETE FROM tg_pack_files WHERE pack_id IN (SELECT id FROM tg_pack_jobs WHERE ${TG_GONE})`).bind(t - 86400, t - 86400, t - 7 * 86400).run();
     await env.DB.prepare(`DELETE FROM tg_pack_jobs WHERE ${TG_GONE}`).bind(t - 86400, t - 86400, t - 7 * 86400).run();
     // Safety net: file bytes of a job that is already done are never kept.

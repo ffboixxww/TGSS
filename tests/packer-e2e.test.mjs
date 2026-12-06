@@ -1,13 +1,16 @@
 // End-to-end packer tests: real Worker code + in-memory D1 (node:sqlite) + strict fake Telegram Bot API.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import zlib from 'node:zlib';
 import * as H from './helpers/packer-harness.mjs';
 
-const { tg, call, drainQueue, makeTgs, queue, worker_, env } = H;
+const { tg, call, drainQueue, makeTgs, queue, worker_, env, markQueueMessageDue } = H;
 const s = await H.setup();
 const hdr = { 'content-type': 'application/octet-stream' };
 
-async function mk(n, name, uid = '555000111') {
+async function mk(n, name, uid = '555000111', autoStart = true) {
+  // Keep pack creation tests independent of the production per-user hourly limiter.
+  H.sql.prepare("DELETE FROM rl WHERE k=?").run('tgpack:create:' + s.userId);
   const c = await call('/api/telegram-packs', { method: 'POST', cookie: s.cookie, body: { source_job_id: s.jobId, telegram_uid: uid, title: 'T', pack_link: name } });
   if (c.status !== 200) return { c };
   const id = c.j.id;
@@ -15,12 +18,14 @@ async function mk(n, name, uid = '555000111') {
     const r = await call(`/api/telegram-packs/${id}/files?idx=${i}&name=E${i}.tgs`, { method: 'POST', cookie: s.cookie, raw: makeTgs(i), headers: hdr });
     assert.equal(r.status, 200, `upload ${i}: ${JSON.stringify(r.j)}`);
   }
-  const st = await call(`/api/telegram-packs/${id}/start`, { method: 'POST', cookie: s.cookie, body: {} });
-  assert.equal(st.status, 200);
+  if (autoStart) {
+    const st = await call(`/api/telegram-packs/${id}/start`, { method: 'POST', cookie: s.cookie, body: {} });
+    assert.equal(st.status, 200);
+  }
   return { c, id };
 }
 const state = async (id) => (await call(`/api/telegram-packs/${id}`, { cookie: s.cookie })).j;
-const deliver = async () => { const body = queue.shift(); let retried = false; await worker_.queue({ messages: [{ body, ack() {}, retry() { retried = true; queue.push(body); } }] }, env); return retried; };
+const deliver = async () => { const body = queue.shift(); let retried = false; await markQueueMessageDue(body); await worker_.queue({ messages: [{ body, ack() {}, retry(opts = {}) { retried = true; H.delays.push(opts?.delaySeconds ?? 0); queue.push(body); } }] }, env); return retried; };
 const withFetch = (fn, run) => { const f0 = globalThis.fetch; globalThis.fetch = (u, i) => fn(f0, u, i); return run().finally(() => { globalThis.fetch = f0; }); };
 
 test('happy path builds the whole pack and notifies the user', async () => {
@@ -181,4 +186,175 @@ test('rate-limit friendliness: no getStickerSet per sticker, paced sends, adapti
   assert.equal(queue.length, 1, 'cron must not add a duplicate message during the flood wait');
   await drainQueue();
   assert.equal((await state(p2.id)).status, 'done');
+});
+
+
+test('rejects malformed and non-TGS uploads on the server before storing bytes', async () => {
+  const { id } = await mk(0, 'BadTgs', '555000111', false);
+  const badJson = await call(`/api/telegram-packs/${id}/files?idx=0&name=Bad.tgs`, {
+    method: 'POST', cookie: s.cookie, raw: zlib.gzipSync(Buffer.from('{not json')),
+    headers: { ...hdr, 'content-type': 'application/octet-stream' }
+  });
+  assert.equal(badJson.status, 400);
+  assert.match(badJson.j.error, /خراب است/);
+  const wrongDims = zlib.gzipSync(Buffer.from(JSON.stringify({ tgs: 1, w: 256, h: 512, fr: 60, ip: 0, op: 60, layers: [] })));
+  const badDims = await call(`/api/telegram-packs/${id}/files?idx=0&name=Wrong.tgs`, {
+    method: 'POST', cookie: s.cookie, raw: wrongDims, headers: { ...hdr, 'content-type': 'application/octet-stream' }
+  });
+  assert.equal(badDims.status, 400);
+  assert.match(badDims.j.error, /۵۱۲/);
+  const noTgs = zlib.gzipSync(Buffer.from(JSON.stringify({ w: 512, h: 512, fr: 60, ip: 0, op: 60, layers: [] })));
+  const missingFlag = await call(`/api/telegram-packs/${id}/files?idx=0&name=NoFlag.tgs`, {
+    method: 'POST', cookie: s.cookie, raw: noTgs, headers: { ...hdr, 'content-type': 'application/octet-stream' }
+  });
+  assert.equal(missingFlag.status, 400);
+  assert.match(missingFlag.j.error, /tgs:1/);
+});
+
+test('bounds streamed upload bodies even without Content-Length', async () => {
+  const { id } = await mk(0, 'Oversize', '555000111', false);
+  const huge = new Uint8Array(65537);
+  huge[0] = 0x1f; huge[1] = 0x8b;
+  const r = await call(`/api/telegram-packs/${id}/files?idx=0&name=Huge.tgs`, {
+    method: 'POST', cookie: s.cookie, raw: huge, headers: { ...hdr, 'content-type': 'application/octet-stream' }
+  });
+  assert.equal(r.status, 413);
+});
+
+test('start transition is atomic and duplicate start cannot enqueue duplicate work', async () => {
+  const { id } = await mk(2, 'StartRace', '555000111', false);
+  const before = queue.length;
+  const [a, b] = await Promise.all([
+    call(`/api/telegram-packs/${id}/start`, { method: 'POST', cookie: s.cookie, body: {} }),
+    call(`/api/telegram-packs/${id}/start`, { method: 'POST', cookie: s.cookie, body: {} })
+  ]);
+  assert.deepEqual([a.status, b.status].sort(), [200, 409]);
+  assert.equal(queue.length - before, 1);
+  await drainQueue();
+});
+
+test('does not process a queued pack before its Telegram retry deadline', async () => {
+  const { id } = await mk(2, 'RetryDeadline');
+  await deliver();
+  tg.failNext = { code: 429, body: { ok: false, error_code: 429, description: 'Too Many Requests: retry after 40', parameters: { retry_after: 40 } } };
+  await deliver();
+  const row = H.sql.prepare('SELECT status, updated_at FROM tg_pack_jobs WHERE id=?').get(id);
+  assert.equal(row.status, 'queued');
+  const before = queue.length;
+  const body = { kind: 'tgpack', id };
+  await worker_.queue({ messages: [{ body, ack() {}, retry() { throw new Error('must not retry'); } }] }, env);
+  assert.equal(queue.length, before);
+  assert.equal((await state(id)).done, 1);
+  assert.ok(row.updated_at > Math.floor(Date.now()/1000) + 30);
+  await drainQueue();
+});
+
+
+test('queue send failure after a sticker preserves the due time and recovers', async () => {
+  const { id } = await mk(3, 'QueueSendFailure');
+  H.failNextQueueSend();
+  const retried = await deliver();
+  assert.equal(retried, true);
+  const row = H.sql.prepare('SELECT status, done, updated_at FROM tg_pack_jobs WHERE id=?').get(id);
+  assert.equal(row.status, 'queued');
+  assert.equal(row.done, 1);
+  assert.ok(row.updated_at > Math.floor(Date.now()/1000));
+  assert.ok(H.delays.at(-1) >= 4);
+  await drainQueue();
+  assert.equal((await state(id)).status, 'done');
+});
+
+test('start survives a queue outage and Cron recovers the durable queued job', async () => {
+  const { id } = await mk(1, 'StartQueueOutage', '555000111', false);
+  H.failNextQueueSend();
+  const started = await call(`/api/telegram-packs/${id}/start`, { method: 'POST', cookie: s.cookie, body: {} });
+  assert.equal(started.status, 202);
+  assert.equal(started.j.queue_pending, true);
+  assert.equal((await state(id)).status, 'queued');
+  assert.equal(queue.length, 0);
+  await worker_.scheduled({}, env);
+  assert.equal(queue.length, 1);
+  await drainQueue();
+  assert.equal((await state(id)).status, 'done');
+});
+
+
+test('permanent getStickerSet errors after pack creation fail clearly instead of retrying for hours', async () => {
+  const { id } = await mk(2, 'MissingSet');
+  await deliver();
+  H.sql.prepare('UPDATE tg_pack_jobs SET inflight_idx=1,inflight_count=1 WHERE id=?').run(id);
+  tg.failNext = { code: 400, body: { ok: false, error_code: 400, description: 'Bad Request: STICKERSET_INVALID' } };
+  await deliver();
+  const st = await state(id);
+  assert.equal(st.status, 'failed');
+  assert.match(st.error, /پک قبلی در تلگرام پیدا نشد/);
+});
+
+test('honors Telegram retry_after values greater than ten minutes', async () => {
+  const { id } = await mk(1, 'LongFlood');
+  tg.failNext = { code: 429, body: { ok: false, error_code: 429, description: 'Too Many Requests', parameters: { retry_after: 1200 } } };
+  await deliver();
+  const row = H.sql.prepare('SELECT status, updated_at FROM tg_pack_jobs WHERE id=?').get(id);
+  assert.equal(row.status, 'queued');
+  assert.ok(row.updated_at > Math.floor(Date.now()/1000) + 1190);
+  assert.ok(H.delays.at(-1) >= 1201);
+  queue.length = 0;
+});
+
+
+test('rejects oversized gzip expansion, overlong animation, and raster assets', async () => {
+  const { id } = await mk(0, 'TgsLimits', '555000111', false);
+  const oversizedExpansion = zlib.gzipSync(Buffer.alloc(4 * 1024 * 1024 + 1, 0));
+  const bomb = await call(`/api/telegram-packs/${id}/files?idx=0&name=Bomb.tgs`, {
+    method: 'POST', cookie: s.cookie, raw: oversizedExpansion, headers: hdr
+  });
+  assert.equal(bomb.status, 400);
+  assert.match(bomb.j.error, /بیش از حد مجاز/);
+  const longAnimation = zlib.gzipSync(Buffer.from(JSON.stringify({ tgs: 1, w: 512, h: 512, fr: 60, ip: 0, op: 181, layers: [] })));
+  const long = await call(`/api/telegram-packs/${id}/files?idx=0&name=Long.tgs`, {
+    method: 'POST', cookie: s.cookie, raw: longAnimation, headers: hdr
+  });
+  assert.equal(long.status, 400);
+  assert.match(long.j.error, /مدت یا نرخ فریم/);
+  const raster = zlib.gzipSync(Buffer.from(JSON.stringify({ tgs: 1, w: 512, h: 512, fr: 60, ip: 0, op: 60, layers: [], assets: [{ id: 'img_0', p: 'https://example.com/a.png' }] })));
+  const image = await call(`/api/telegram-packs/${id}/files?idx=0&name=Image.tgs`, {
+    method: 'POST', cookie: s.cookie, raw: raster, headers: hdr
+  });
+  assert.equal(image.status, 400);
+  assert.match(image.j.error, /منبع تصویر/);
+});
+
+
+test('upload racing with start cannot append an uncounted file after manifest freeze', async () => {
+  const { id } = await mk(1, 'UploadStartRace', '555000111', false);
+  const [upload, started] = await Promise.all([
+    call(`/api/telegram-packs/${id}/files?idx=1&name=Late.tgs`, { method: 'POST', cookie: s.cookie, raw: makeTgs(99), headers: hdr }),
+    call(`/api/telegram-packs/${id}/start`, { method: 'POST', cookie: s.cookie, body: {} })
+  ]);
+  assert.equal(started.status, 200);
+  assert.ok(upload.status === 200 || upload.status === 409);
+  const st = await state(id);
+  const fileCount = H.sql.prepare('SELECT COUNT(*) AS n FROM tg_pack_files WHERE pack_id=?').get(id).n;
+  assert.equal(fileCount, st.total);
+  await drainQueue();
+  assert.equal((await state(id)).status, 'done');
+});
+
+
+test('only an uploading pack can be cancelled; its file rows are removed immediately', async () => {
+  const { id } = await mk(1, 'CancelUpload', '555000111', false);
+  const cancelled = await call(`/api/telegram-packs/${id}`, { method: 'DELETE', cookie: s.cookie });
+  assert.equal(cancelled.status, 200);
+  assert.equal((await state(id)).status, 'cancelled');
+  assert.equal(H.sql.prepare('SELECT COUNT(*) AS n FROM tg_pack_files WHERE pack_id=?').get(id).n, 0);
+  const start = await call(`/api/telegram-packs/${id}/start`, { method: 'POST', cookie: s.cookie, body: {} });
+  assert.equal(start.status, 409);
+
+  const { id: queuedId } = await mk(1, 'CannotCancelQueued');
+  const refused = await call(`/api/telegram-packs/${queuedId}`, { method: 'DELETE', cookie: s.cookie });
+  assert.equal(refused.status, 409);
+  await drainQueue();
+  H.sql.prepare('UPDATE tg_pack_jobs SET updated_at=? WHERE id=?').run(Math.floor(Date.now()/1000) - 86401, id);
+  await worker_.scheduled({}, env);
+  assert.equal(H.sql.prepare('SELECT COUNT(*) AS n FROM tg_pack_jobs WHERE id=?').get(id).n, 0);
 });
