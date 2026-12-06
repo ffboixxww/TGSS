@@ -632,3 +632,15 @@ body.color-modal-open{overflow:hidden}
 
 .tg-pack-warn{margin:10px 0;padding:10px 12px;border-radius:12px;border:1px solid #f59e0b;background:rgba(245,158,11,.12);color:var(--text);line-height:1.8;font-size:14px}
 .tg-pack-warn b{color:#f59e0b}
+
+/* Skipped Telegram sticker notice and replacement controls */
+.tg-skip-note{margin:10px 0 0;padding:11px 13px;border:1px solid color-mix(in srgb,var(--warn) 35%,var(--br));border-radius:12px;background:color-mix(in srgb,var(--warn) 8%,var(--surface));color:var(--mut);font-size:12px;line-height:1.9}
+.tg-pack-result{display:flex;flex-direction:column;gap:9px}
+.tg-replace-list{display:flex;flex-direction:column;gap:9px;margin-top:6px}
+.tg-replace-list> b{font-size:13px}
+.tg-replace-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px;border:1px solid var(--line);border-radius:11px;background:var(--soft);flex-wrap:wrap}
+.tg-replace-row>div{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1}
+.tg-replace-row small{font-size:11px;color:var(--mut);overflow-wrap:anywhere}
+.tg-replace-picker{display:inline-flex!important;align-items:center;gap:8px;margin:0!important;padding:7px 10px;border:1px solid var(--line);border-radius:9px;cursor:pointer;font-size:12px!important;white-space:nowrap}
+.tg-replace-picker input{width:min(190px,48vw)!important;min-height:unset!important;padding:4px!important;border:0!important;background:transparent!important;font-size:11px}
+.tg-replace-error{color:var(--warn)!important;flex-basis:100%;font-size:11px!important}

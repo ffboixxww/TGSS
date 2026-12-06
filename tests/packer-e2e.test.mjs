@@ -85,18 +85,93 @@ test('network error on add => retry, no duplicate sticker', async () => {
   assert.equal(tg.sets.get('NetPack_by_EmojiPackBot').stickers.length, 3);
 });
 
-test('existing pack name fails cleanly; permanent Telegram error fails the job', async () => {
+test('existing pack name fails cleanly; a rejected sticker is skipped and later files continue', async () => {
   const a = await mk(2, 'HappyPack'); await drainQueue();
   const st = await state(a.id);
   assert.equal(st.status, 'failed'); assert.match(st.error, /وجود دارد/);
   const b = await mk(3, 'RejectPack'); await deliver();
-  tg.failNext = { code: 400, body: { ok: false, error_code: 400, description: 'Bad Request: STICKER_VIDEO_BIG' } };
-  // failNext hits getStickerSet first (non-network error with done>0 -> job stays retryable) – clear it and fail the add itself
-  tg.failNext = null;
   let n = 0;
-  await withFetch(async (f0, u, i) => (String(u).includes('addStickerToSet') && n++ === 0) ? new Response(JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: STICKER_VIDEO_BIG' }), { status: 400 }) : f0(u, i), () => deliver());
+  await withFetch(async (f0, u, i) => (String(u).includes('addStickerToSet') && n++ === 0)
+    ? new Response(JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: STICKER_VIDEO_BIG' }), { status: 400 })
+    : f0(u, i), () => deliver());
+  await drainQueue();
   const sb = await state(b.id);
-  assert.equal(sb.status, 'failed'); assert.match(sb.error, /STICKER_VIDEO_BIG/);
+  assert.equal(sb.status, 'done'); assert.equal(sb.done, 2); assert.equal(sb.skipped_count, 1);
+  assert.equal(sb.files[1].status, 'skipped');
+  assert.equal(tg.sets.get('RejectPack_by_EmojiPackBot').stickers.length, 2);
+  assert.ok(tg.messages.some((m) => /۱ فایل|1 فایل/.test(m.text) && /جایگزینی/.test(m.text)));
+});
+
+
+
+test('non-file Telegram errors at upload stage stop the pack instead of being skipped', async () => {
+  const { id } = await mk(2, 'UserAccessError');
+  await withFetch(async (_f0, u) => {
+    if (String(u).includes('uploadStickerFile')) {
+      return new Response(JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: user not found' }), { status: 400 });
+    }
+    return _f0(u);
+  }, () => deliver());
+  const st = await state(id);
+  assert.equal(st.status, 'failed');
+  assert.equal(st.skipped_count, 0);
+  assert.match(st.error, /user not found/);
+});
+
+test('locally invalid TGS files are recorded as skipped and do not stop healthy files', async () => {
+  const c = await call('/api/telegram-packs', { method: 'POST', cookie: s.cookie, body: { source_job_id: s.jobId, telegram_uid: '555000111', title: 'T', pack_link: 'LocalSkip' } });
+  assert.equal(c.status, 200);
+  const id = c.j.id;
+  await call(`/api/telegram-packs/${id}/files?idx=0&name=Good0.tgs`, { method: 'POST', cookie: s.cookie, raw: makeTgs(0), headers: hdr });
+  const skipped = await call(`/api/telegram-packs/${id}/files?idx=1&name=Broken.tgs&skip=1`, { method: 'POST', cookie: s.cookie, body: { reason: 'GZIP یا JSON خراب است.' } });
+  assert.equal(skipped.status, 200); assert.equal(skipped.j.skipped, true);
+  await call(`/api/telegram-packs/${id}/files?idx=2&name=Good2.tgs`, { method: 'POST', cookie: s.cookie, raw: makeTgs(2), headers: hdr });
+  const started = await call(`/api/telegram-packs/${id}/start`, { method: 'POST', cookie: s.cookie, body: {} });
+  assert.equal(started.status, 200);
+  await drainQueue();
+  const st = await state(id);
+  assert.equal(st.status, 'done'); assert.equal(st.done, 2); assert.equal(st.skipped_count, 1);
+  assert.equal(st.files[1].status, 'skipped');
+  assert.equal(tg.sets.get('LocalSkip_by_EmojiPackBot').stickers.length, 2);
+});
+
+test('all rejected files create a replaceable state; first replacement creates the pack', async () => {
+  const c = await call('/api/telegram-packs', { method: 'POST', cookie: s.cookie, body: { source_job_id: s.jobId, telegram_uid: '555000111', title: 'T', pack_link: 'AllSkip' } });
+  assert.equal(c.status, 200);
+  const id = c.j.id;
+  await call(`/api/telegram-packs/${id}/files?idx=0&name=Broken.tgs&skip=1`, { method: 'POST', cookie: s.cookie, body: { reason: 'فایل اولیه خراب است.' } });
+  await call(`/api/telegram-packs/${id}/start`, { method: 'POST', cookie: s.cookie, body: {} });
+  await drainQueue();
+  let st = await state(id);
+  assert.equal(st.status, 'needs_replacement'); assert.equal(st.done, 0); assert.equal(st.skipped_count, 1); assert.equal(st.link, '');
+  const replacement = await call(`/api/telegram-packs/${id}/replace?idx=0&name=Healthy.tgs`, { method: 'POST', cookie: s.cookie, raw: makeTgs(99), headers: hdr });
+  assert.equal(replacement.status, 202);
+  await drainQueue();
+  st = await state(id);
+  assert.equal(st.status, 'done'); assert.equal(st.done, 1); assert.equal(st.skipped_count, 0);
+  assert.ok(st.link.includes('AllSkip_by_EmojiPackBot'));
+});
+
+test('user can replace one Telegram-rejected file after partial pack completion', async () => {
+  const { id } = await mk(3, 'ReplaceAfterPartial');
+  await deliver(); // first sticker creates the set
+  let n = 0;
+  await withFetch(async (f0, u, i) => (String(u).includes('addStickerToSet') && n++ === 0)
+    ? new Response(JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: STICKER_TGS_NOT_SUPPORTED' }), { status: 400 })
+    : f0(u, i), () => deliver());
+  await drainQueue();
+  let st = await state(id);
+  assert.equal(st.status, 'done'); assert.equal(st.done, 2); assert.equal(st.skipped_count, 1);
+  const replacement = await call(`/api/telegram-packs/${id}/replace?idx=1&name=Replacement.tgs`, { method: 'POST', cookie: s.cookie, raw: makeTgs(44), headers: hdr });
+  assert.equal(replacement.status, 202);
+  await drainQueue();
+  st = await state(id);
+  assert.equal(st.status, 'done'); assert.equal(st.done, 3); assert.equal(st.skipped_count, 0);
+  assert.equal(st.files[1].status, 'done');
+  const bySource = await call(`/api/telegram-packs?source_job_id=${s.jobId}`, { cookie: s.cookie });
+  assert.equal(bySource.status, 200);
+  assert.equal(bySource.j.id, id);
+  assert.equal(bySource.j.skipped_count, 0);
 });
 
 test('user who did not press Start gets a clear 400', async () => {
@@ -131,8 +206,20 @@ test('bot messages the user when the pack fails (permanent error, existing name,
   tg.messages.length = 0;
   const c = await mk(3, 'RejectMsg'); await deliver();
   let n = 0;
-  await withFetch(async (f0, u, i) => (String(u).includes('addStickerToSet') && n++ === 0) ? new Response(JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: STICKER_VIDEO_BIG' }), { status: 400 }) : f0(u, i), () => deliver());
-  assert.ok(tg.messages.some((m) => /STICKER_VIDEO_BIG/.test(m.text) && String(m.chat_id) === '555000111'), 'permanent-error notice');
+  await withFetch(async (f0, u, i) => (String(u).includes('addStickerToSet') && n++ === 0)
+    ? new Response(JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: STICKER_VIDEO_BIG' }), { status: 400 })
+    : f0(u, i), () => deliver());
+  await drainQueue();
+  assert.equal((await state(c.id)).status, 'done');
+  assert.ok(tg.messages.some((m) => /فایل/.test(m.text) && /جایگزینی/.test(m.text)), 'skipped-file replacement notice');
+  tg.messages.length = 0;
+  const fatal = await mk(2, 'FatalPack'); await deliver();
+  let fatalN = 0;
+  await withFetch(async (f0, u, i) => (String(u).includes('addStickerToSet') && fatalN++ === 0)
+    ? new Response(JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: STICKERSET_NAME_OCCUPIED' }), { status: 400 })
+    : f0(u, i), () => deliver());
+  assert.equal((await state(fatal.id)).status, 'failed');
+  assert.ok(tg.messages.some((m) => /❌/.test(m.text) && /STICKERSET_NAME_OCCUPIED/.test(m.text)));
   tg.messages.length = 0;
   const d = await mk(2, 'StuckPack');
   H.sql.prepare('UPDATE tg_pack_jobs SET updated_at=? WHERE id=?').run(Math.floor(Date.now() / 1000) - 4 * 3600, d.id);
@@ -160,7 +247,7 @@ test('corrupted stored data is caught before Telegram with a clear diagnostic', 
   await call(`/api/telegram-packs/${pid}/start`, { method: 'POST', cookie: s.cookie, body: {} });
   await drainQueue();
   const st = await state(pid);
-  assert.equal(st.status, 'failed'); assert.match(st.error, /خراب است/);
+  assert.equal(st.status, 'needs_replacement'); assert.equal(st.files[0].status, 'skipped'); assert.match(st.files[0].error, /خراب/);
 });
 
 test('rate-limit friendliness: no getStickerSet per sticker, paced sends, adaptive slowdown after 429', async () => {
