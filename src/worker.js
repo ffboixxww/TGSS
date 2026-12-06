@@ -509,7 +509,9 @@ const GATED = [/^\/app\.js$/, /^\/lib\//, /^\/vendor\//];
 
 // ---------- Telegram custom-emoji packer ----------
 function isTelegramBotTokenFormat(token) {
-  return /^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(String(token || ''));
+  // Use an explicit ASCII digit class to avoid accidental double-escaping of \d.
+  // Whitespace around a pasted token is ignored; the token itself is never logged.
+  return /^[0-9]{5,}:[A-Za-z0-9_-]{20,}$/.test(String(token ?? '').trim());
 }
 async function tgPackCall(env, token, method, body) {
   let response, raw;

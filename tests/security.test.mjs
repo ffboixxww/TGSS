@@ -25,10 +25,11 @@ test('blocks local, private, metadata and IP-literal endpoints', () => {
   ]) assert.equal(okBase(value), false, value);
 });
 
-test('accepts valid Telegram bot token shapes and rejects malformed values', () => {
+test('accepts valid Telegram bot token shapes and rejects malformed or double-escaped values', () => {
   assert.equal(isTelegramBotTokenFormat('123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ_123456'), true);
+  assert.equal(isTelegramBotTokenFormat(' 123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ_123456\n'), true);
   assert.equal(isTelegramBotTokenFormat('12345:abcdefghijklmnopqrs'), false);
   assert.equal(isTelegramBotTokenFormat('abcde:ABCDEFGHIJKLMNOPQRSTUVWXYZ_123456'), false);
-  assert.equal(isTelegramBotTokenFormat('\\\\d12345:ABCDEFGHIJKLMNOPQRSTUVWXYZ_123456'), false);
+  assert.equal(isTelegramBotTokenFormat('\\d12345:ABCDEFGHIJKLMNOPQRSTUVWXYZ_123456'), false);
   assert.equal(isTelegramBotTokenFormat(''), false);
 });
