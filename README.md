@@ -11,6 +11,10 @@
 - `tests/`: تست‌های واحد و یکپارچه Worker، صف و Telegram API شبیه‌سازی‌شده
 - `wrangler.toml`: تنظیمات Worker، D1 و Queue
 
+## نکته مهم درباره مقصد Deploy
+
+نام Worker در `wrangler.toml` باید دقیقاً `tgss` باشد؛ این نام با Worker فعال در لاگ‌های Cloudflare و دامنه `tgss.fjvdusjr.workers.dev` مطابقت دارد. اگر نام `tgs` باشد، اجرای `wrangler deploy` نسخه دیگری با نام `tgs` را منتشر می‌کند و Worker فعال `tgss` ممکن است همچنان مسیر `/api/emoji-download/info` را نشناسد و 404 بدهد.
+
 ## استقرار
 
 1. قبل از انتشار، از مخزن و D1 نسخه پشتیبان بگیر.
