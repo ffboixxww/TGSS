@@ -1,4 +1,4 @@
-import { cleanTelegramId, parseTelegramPackName, cleanUploadName } from './telegram-pack-utils.js';
+import { cleanTelegramId, parseTelegramPackName, parseAnyPackName, cleanUploadName } from './telegram-pack-utils.js';
 // Emoji Rebrander – Cloudflare Worker (free plan friendly).
 // Light work only: the heavy Lottie work happens in the user's browser.
 // This Worker: user accounts (time + pack quota), stores jobs, runs the slow AI call in a Queue consumer, manages API keys.
@@ -26,20 +26,55 @@ const ip = (req) => req.headers.get('cf-connecting-ip') || '0.0.0.0';
 // ---------- crypto helpers ----------
 const b64 = (buf) => { let s = ''; const u = new Uint8Array(buf); for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000)); return btoa(s); };
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-async function aesKey(env) {
-  if (!env.ENC_KEY) throw new Error('ENC_KEY secret is not set');
-  const h = await crypto.subtle.digest('SHA-256', enc.encode(env.ENC_KEY));
-  return crypto.subtle.importKey('raw', h, 'AES-GCM', false, ['encrypt', 'decrypt']);
+// Ciphertext formats (both stay readable forever; no stored value is ever deleted or rewritten automatically):
+//   legacy:  <iv>.<ct>              AES-GCM, key = SHA-256(ENC_KEY)                      (written by all earlier releases)
+//   v2:      v2.<iv>.<ct>           AES-GCM, key = HKDF-SHA256(ENC_KEY, info = purpose), purpose bound as AAD
+// New values are written as v2 only when the plain (non-secret) variable ENC_WRITE_V2=1 is set, so the first
+// deploy stays rollback-safe. ENC_KEY_PREVIOUS (optional secret) is only used to READ values during a key rotation.
+const legacyAesKey = async (master) => crypto.subtle.importKey('raw', await crypto.subtle.digest('SHA-256', enc.encode(master)), 'AES-GCM', false, ['encrypt', 'decrypt']);
+async function v2AesKey(master, purpose) {
+  const base = await crypto.subtle.importKey('raw', enc.encode(master), 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: enc.encode('emoji-rebrander/v2'), info: enc.encode('enc|' + purpose) }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
 }
-async function encrypt(env, text) {
+const masterKeys = (env) => [env.ENC_KEY, env.ENC_KEY_PREVIOUS].filter((k) => typeof k === 'string' && k.length >= 20);
+async function encrypt(env, text, purpose = 'generic', forceV2 = false) {
+  if (!env.ENC_KEY) throw new Error('ENC_KEY secret is not set');
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await aesKey(env), enc.encode(text));
+  if (forceV2 || String(env.ENC_WRITE_V2 || '') === '1') {
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(purpose) }, await v2AesKey(env.ENC_KEY, purpose), enc.encode(text));
+    return 'v2.' + b64(iv) + '.' + b64(ct);
+  }
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await legacyAesKey(env.ENC_KEY), enc.encode(text));
   return b64(iv) + '.' + b64(ct);
 }
-async function decrypt(env, s) {
-  const [iv, ct] = s.split('.');
-  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv) }, await aesKey(env), unb64(ct));
-  return dec.decode(pt);
+async function decrypt(env, s, purpose = 'generic') {
+  if (!env.ENC_KEY) throw new Error('ENC_KEY secret is not set');
+  const parts = String(s || '').split('.');
+  const isV2 = parts.length === 3 && parts[0] === 'v2';
+  if (!isV2 && parts.length !== 2) throw new Error('unsupported ciphertext');
+  const iv = unb64(isV2 ? parts[1] : parts[0]), ct = unb64(isV2 ? parts[2] : parts[1]);
+  let lastErr;
+  for (const master of masterKeys(env)) {
+    try {
+      const pt = isV2
+        ? await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(purpose) }, await v2AesKey(master, purpose), ct)
+        : await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, await legacyAesKey(master), ct);
+      return dec.decode(pt);
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error('decrypt failed');
+}
+// Remove anything that looks like a credential from text that may be stored, logged or shown to a person.
+function redact(env, value, extra = []) {
+  let out = String(value ?? '');
+  for (const secret of [env?.ENC_KEY, env?.ENC_KEY_PREVIOUS, env?.ADMIN_PASSWORD, ...extra]) {
+    if (typeof secret === 'string' && secret.length >= 8) out = out.split(secret).join('[redacted]');
+  }
+  return out
+    .replace(/\b[0-9]{5,}:[A-Za-z0-9_-]{20,}/g, '[redacted-token]')
+    .replace(/\b(?:sk|rk|pk)-[A-Za-z0-9_-]{8,}/g, '[redacted-key]')
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[redacted-key]')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]{10,}/gi, 'Bearer [redacted]');
 }
 async function hmac(env, msg) {
   const k = await crypto.subtle.importKey('raw', enc.encode('sess:' + env.ENC_KEY), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
@@ -71,16 +106,85 @@ async function getSetting(env, k, d) {
 const USR_COOKIE = '__Host-usr', ADM_COOKIE = '__Host-adm';
 const sha256hex = async (t) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(t)))].map((b) => b.toString(16).padStart(2, '0')).join('');
 const secretEq = async (a, b) => safeEq(await sha256hex('c|' + a), await sha256hex('c|' + b));   // no length leak
-const adminSig = async (env, exp) => hmac(env, `adm|${exp}|${(await sha256hex('pw|' + env.ADMIN_PASSWORD)).slice(0, 24)}`);
-async function makeSession(env) {
-  const exp = now() + 12 * 3600;
-  return `${exp}.${await adminSig(env, exp)}`;
+// Sessions live in D1 (table `sessions`) and the cookie only carries a random 256-bit token; D1 stores just its SHA-256.
+// That makes every session revocable server-side (logout, password change, disabling/deleting a user, "revoke all").
+// A fresh token is issued at every login, so a token planted by an attacker before login (fixation) is never promoted.
+// Cookies issued by older releases (stateless HMAC format) are rejected: everyone logs in once after this deploy.
+const SESSION_RE = /^s1\.[A-Za-z0-9_-]{43}$/;
+const ADMIN_SESSION_SEC = 12 * 3600, ADMIN_IDLE_SEC = 2 * 3600;
+const b64url = (buf) => b64(buf).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const sessionHash = (token) => sha256hex('sess|' + token);
+// Admin sessions are bound to the current ADMIN_PASSWORD: changing that secret invalidates them all.
+const adminOwner = async (env) => 'admin:' + (await sha256hex('pw|' + env.ADMIN_PASSWORD)).slice(0, 24);
+async function createSession(env, kind, owner, ttl, keep) {
+  const token = 's1.' + b64url(crypto.getRandomValues(new Uint8Array(32)));
+  const t = now();
+  await env.DB.batch([
+    env.DB.prepare('INSERT INTO sessions (id_hash,kind,user_id,created_at,expires_at,last_seen) VALUES (?,?,?,?,?,?)').bind(await sessionHash(token), kind, owner, t, t + ttl, t),
+    env.DB.prepare('DELETE FROM sessions WHERE kind=? AND user_id=? AND id_hash NOT IN (SELECT id_hash FROM sessions WHERE kind=? AND user_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?)').bind(kind, owner, kind, owner, keep),
+  ]);
+  return token;
 }
+async function revokeSessionCookie(req, env, cookieName) {
+  const tok = getCookie(req, cookieName);
+  if (SESSION_RE.test(tok)) await env.DB.prepare('DELETE FROM sessions WHERE id_hash=?').bind(await sessionHash(tok)).run();
+}
+const revokeUserSessions = (env, userId) => env.DB.prepare("DELETE FROM sessions WHERE kind='user' AND user_id=?").bind(userId).run();
 async function isAdmin(req, env) {
   if (!env.ADMIN_PASSWORD) return false;
-  const [exp, sig] = getCookie(req, ADM_COOKIE).split('.');
-  if (!/^\d{10}$/.test(exp) || !sig || !Number.isSafeInteger(Number(exp)) || Number(exp) < now()) return false;
-  return safeEq(sig, await adminSig(env, exp));
+  const tok = getCookie(req, ADM_COOKIE);
+  if (!SESSION_RE.test(tok)) return false;
+  const t = now(), h = await sessionHash(tok);
+  const row = await env.DB.prepare("SELECT last_seen FROM sessions WHERE id_hash=? AND kind='admin' AND user_id=? AND expires_at>? AND last_seen>?")
+    .bind(h, await adminOwner(env), t, t - ADMIN_IDLE_SEC).first();
+  if (!row) return false;
+  if (t - Number(row.last_seen) > 60) await env.DB.prepare('UPDATE sessions SET last_seen=? WHERE id_hash=?').bind(t, h).run();
+  return true;
+}
+
+// ---------- security event log (no secrets, bounded, retained 90 days) ----------
+const ipTag = async (env, req) => (await sha256hex('ip|' + env.ENC_KEY + '|' + ip(req))).slice(0, 12);
+async function secEvent(env, req, type, actor = '', detail = '') {
+  try {
+    const tag = req ? await ipTag(env, req) : '';
+    if ((await rlHit(env, `sev:${type}:${tag}`, 3600)) > 30) return;   // a flood of one event type cannot flood the table
+    await env.DB.prepare('INSERT INTO security_events (ts,type,actor,ip_tag,detail) VALUES (?,?,?,?,?)')
+      .bind(now(), String(type).slice(0, 40), String(actor).slice(0, 40), tag, redact(env, detail).slice(0, 300)).run();
+  } catch { /* logging must never break a request */ }
+}
+
+// ---------- optional Cloudflare Access (Zero Trust) gate for /api/admin/* ----------
+// Disabled while neither CF_ACCESS_TEAM_DOMAIN nor CF_ACCESS_AUD is set. Once either is set the gate FAILS CLOSED:
+// a half-configured, unreachable-JWKS, expired, wrong-audience or badly signed token all deny access.
+let jwksCache = { at: 0, team: '', keys: null };
+const b64urlToBytes = (v) => { const p = String(v).replace(/-/g, '+').replace(/_/g, '/'); return unb64(p + '='.repeat((4 - (p.length % 4)) % 4)); };
+async function accessAllows(req, env) {
+  const team = String(env.CF_ACCESS_TEAM_DOMAIN || '').trim().toLowerCase(), aud = String(env.CF_ACCESS_AUD || '').trim();
+  if (!team && !aud) return true;
+  if (!/^[a-z0-9-]{1,63}\.cloudflareaccess\.com$/.test(team) || !/^[A-Za-z0-9]{16,128}$/.test(aud)) return false;
+  try {
+    const jwt = String(req.headers.get('cf-access-jwt-assertion') || '');
+    const parts = jwt.split('.');
+    if (parts.length !== 3 || jwt.length > 8000) return false;
+    const header = JSON.parse(dec.decode(b64urlToBytes(parts[0])));
+    const payload = JSON.parse(dec.decode(b64urlToBytes(parts[1])));
+    if (header.alg !== 'RS256' || typeof header.kid !== 'string') return false;
+    const t = now();
+    if (jwksCache.team !== team || !jwksCache.keys || t - jwksCache.at > 600) {
+      const r = await fetch(`https://${team}/cdn-cgi/access/certs`, { redirect: 'manual', signal: AbortSignal.timeout(5000) });
+      if (!r.ok) return false;
+      const j = await r.json();
+      if (!Array.isArray(j?.keys)) return false;
+      jwksCache = { at: t, team, keys: j.keys };
+    }
+    const jwk = jwksCache.keys.find((k) => k.kid === header.kid && k.kty === 'RSA');
+    if (!jwk) return false;
+    const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+    if (!(await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, b64urlToBytes(parts[2]), enc.encode(parts[0] + '.' + parts[1])))) return false;
+    const auds = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+    const claimsOk = payload.iss === `https://${team}` && auds.includes(aud) && Number(payload.exp) > t && (!payload.nbf || Number(payload.nbf) <= t + 60);
+    return claimsOk && (typeof payload.email === 'string' || typeof payload.sub === 'string');
+  } catch { return false; }
 }
 function secretProblem(env) {
   if (!env.ENC_KEY || env.ENC_KEY.trim().length < 20) return 'ENC_KEY secret must be at least 20 random characters';
@@ -147,8 +251,11 @@ async function callModel(env, payload, timeoutMs = 120000) {
   for (const row of results) {
     const adapter = ADAPTERS[row.provider];
     if (!adapter) continue;
+    let key = '';
     try {
-      const key = await decrypt(env, row.key_enc);
+      // Re-validate at use time: a row saved by an older release (or edited directly in D1) is never trusted.
+      if (!okBase(row.base_url)) throw new Error('invalid provider base URL');
+      key = await decrypt(env, row.key_enc, 'api-key');
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), timeoutMs);
       let text;
@@ -158,12 +265,13 @@ async function callModel(env, payload, timeoutMs = 120000) {
       await env.DB.prepare('UPDATE keys SET ok=ok+1, fails_in_row=0, last_used=?, last_error=\'\' WHERE id=?').bind(now(), row.id).run();
       return { text, keyId: row.id, label: row.label };
     } catch (e) {
-      lastErr = `${row.label}: ${e.message}`;
+      const safeMsg = redact(env, e.message, [key]);
+      lastErr = `${row.label}: ${safeMsg}`;
       const fatal = e.status === 401 || e.status === 403;     // bad key -> long cooldown
       const n = row.fails_in_row + 1;
       const cool = fatal ? 3600 : Math.min(1800, 30 * 2 ** Math.min(n, 6));
       await env.DB.prepare('UPDATE keys SET fail=fail+1, fails_in_row=?, cooldown_until=?, last_used=?, last_error=? WHERE id=?')
-        .bind(n, now() + cool, now(), String(e.message).slice(0, 300), row.id).run();
+        .bind(n, now() + cool, now(), safeMsg.slice(0, 300), row.id).run();
     }
   }
   const e = new Error('all keys failed. last: ' + lastErr); e.code = 'NO_KEYS'; throw e;
@@ -270,10 +378,15 @@ async function runJob(env, id) {
       if (e.code === 'NO_KEYS') break;
     }
   }
+  // Users get a generic message; the redacted technical reason goes to the admin-only security/diagnostic log
+  // (and per-key `last_error`, which the admin panel shows).
+  const reason = redact(env, lastErr?.message || 'unknown').slice(0, 280);
   if (lastErr?.code === 'NO_KEYS') {
-    await env.DB.prepare("UPDATE jobs SET status='waiting_keys', progress='waiting for a working API key (auto retry)', error=?, updated_at=? WHERE id=?").bind(String(lastErr.message).slice(0, 400), now(), id).run();
+    await env.DB.prepare("UPDATE jobs SET status='waiting_keys', progress='waiting for a working API key (auto retry)', error=?, updated_at=? WHERE id=?").bind('سرویس تحلیل موقتاً در دسترس نیست؛ به‌صورت خودکار دوباره تلاش می‌شود.', now(), id).run();
+    await secEvent(env, null, 'analysis_waiting_keys', '', reason);
   } else {
-    await env.DB.prepare("UPDATE jobs SET status='failed', progress='failed', error=?, updated_at=? WHERE id=?").bind(String(lastErr?.message || 'unknown').slice(0, 400), now(), id).run();
+    await env.DB.prepare("UPDATE jobs SET status='failed', progress='failed', error=?, updated_at=? WHERE id=?").bind('تحلیل پک با خطا روبه‌رو شد؛ دوباره تلاش کن.', now(), id).run();
+    await secEvent(env, null, 'analysis_failed', '', reason);
   }
 }
 
@@ -286,6 +399,8 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, pass_hash TEXT NOT NULL, note TEXT DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, duration_sec INTEGER NOT NULL DEFAULT 2592000, expires_at INTEGER NOT NULL, pack_limit INTEGER NOT NULL DEFAULT 10, packs_used INTEGER NOT NULL DEFAULT 0, last_login INTEGER NOT NULL DEFAULT 0, last_used INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS user_colors (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', hex TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(user_id, hex))`,
   `CREATE TABLE IF NOT EXISTS tg_pack_jobs (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, source_job_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'uploading', progress TEXT DEFAULT '', error TEXT DEFAULT '', telegram_uid TEXT NOT NULL, pack_name TEXT NOT NULL, pack_title TEXT NOT NULL, bot_username TEXT NOT NULL, token_enc TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, inflight_idx INTEGER, inflight_count INTEGER, pace INTEGER NOT NULL DEFAULT 4, site_url TEXT DEFAULT '', finalize_chat_id TEXT DEFAULT '', finalize_message_id INTEGER, final_notice_sent INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, user_id TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, last_seen INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS security_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, type TEXT NOT NULL, actor TEXT DEFAULT '', ip_tag TEXT DEFAULT '', detail TEXT DEFAULT '')`,
   `CREATE TABLE IF NOT EXISTS tg_pack_files (id TEXT PRIMARY KEY, pack_id TEXT NOT NULL, user_id TEXT NOT NULL, idx INTEGER NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, data BLOB, status TEXT NOT NULL DEFAULT 'pending', error TEXT DEFAULT '', UNIQUE(pack_id, idx))`,
 ];
 let schemaP = null;
@@ -364,6 +479,9 @@ function ensureSchema(env) {
       env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_jobs_user ON jobs(user_id, counted, status)'),
       env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at)'),
       env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_user_colors_user ON user_colors(user_id, created_at DESC)'),
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_sessions_owner ON sessions(kind, user_id)'),
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_sessions_exp ON sessions(expires_at)'),
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_sec_events_ts ON security_events(ts)'),
     ]);
   })().catch((e) => { schemaP = null; throw e; }));
 }
@@ -382,10 +500,10 @@ const setCookie = (name, val, maxAge) => `${name}=${encodeURIComponent(val)}; Pa
 // Stored as p1$<iterations>$<salt>$<hash> so the cost can be raised later without breaking old hashes.
 const PBKDF2_ITER = 50000;
 const DUMMY_SALT = 'AAAAAAAAAAAAAAAAAAAAAA==';
-async function hashPassword(env, password, saltB64, iter = PBKDF2_ITER) {
+async function hashPassword(env, password, saltB64, iter = PBKDF2_ITER, pepper = env.ENC_KEY) {
   const salt = saltB64 ? unb64(saltB64) : crypto.getRandomValues(new Uint8Array(16));
   if (salt.length !== 16 || !Number.isSafeInteger(iter) || iter < 1000 || iter > 100000) throw new Error('PBKDF2 parameters are invalid or unsupported');
-  const km = await crypto.subtle.importKey('raw', enc.encode(env.ENC_KEY + '|' + password), 'PBKDF2', false, ['deriveBits']);
+  const km = await crypto.subtle.importKey('raw', enc.encode(pepper + '|' + password), 'PBKDF2', false, ['deriveBits']);
   const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, km, 256);
   return `p1$${iter}$${b64(salt)}$${b64(bits)}`;
 }
@@ -395,23 +513,24 @@ async function verifyPassword(env, password, stored) {
   // Cloudflare Workers WebCrypto supports at most 100,000 PBKDF2 iterations.
   // Bound stored values too, so a corrupt row cannot request unbounded CPU work.
   if (v !== 'p1' || !Number.isSafeInteger(iterations) || iterations < 1000 || iterations > 100000 || !salt || !digest) return false;
-  try { return safeEq(await hashPassword(env, password, salt, iterations), stored); }
-  catch { return false; }
+  // Returns 'current' | 'previous' | false. 'previous' only occurs during an ENC_KEY rotation (ENC_KEY_PREVIOUS set)
+  // and tells the caller to re-hash the password under the new key.
+  try {
+    if (safeEq(await hashPassword(env, password, salt, iterations), stored)) return 'current';
+    if (typeof env.ENC_KEY_PREVIOUS === 'string' && env.ENC_KEY_PREVIOUS.length >= 20 &&
+        safeEq(await hashPassword(env, password, salt, iterations, env.ENC_KEY_PREVIOUS), stored)) return 'previous';
+    return false;
+  } catch { return false; }
 }
 const USER_SESSION_SEC = 7 * 86400;
-async function makeUserSession(env, u) {
-  const exp = now() + USER_SESSION_SEC;
-  return `${u.id}.${exp}.${await hmac(env, `u|${u.id}|${exp}|${u.pass_hash.slice(-12)}`)}`;
-}
-// Returns the user row for a valid session (and an enabled account), else null.
+// Returns the user row for a valid, unrevoked session of an enabled, unexpired account, else null.
+// One JOIN checks session validity AND the live account state, so disabling/deleting a user takes effect immediately.
 async function getUser(req, env) {
   const tok = getCookie(req, USR_COOKIE);
-  const [id, exp, sig] = tok.split('.');
-  if (!id || !/^\d{10}$/.test(exp) || !sig || !Number.isSafeInteger(Number(exp)) || Number(exp) < now() || !/^[a-f0-9]{32}$/.test(id)) return null;
-  const u = await env.DB.prepare('SELECT * FROM users WHERE id=?').bind(id).first();
-  if (!u || !u.enabled || Number(u.expires_at) <= now()) return null;
-  if (!safeEq(sig, await hmac(env, `u|${u.id}|${exp}|${u.pass_hash.slice(-12)}`))) return null;
-  return u;
+  if (!SESSION_RE.test(tok)) return null;
+  const t = now();
+  return (await env.DB.prepare("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id_hash=? AND s.kind='user' AND s.expires_at>? AND u.enabled=1 AND u.expires_at>?")
+    .bind(await sessionHash(tok), t, t).first()) || null;
 }
 const userStatus = (u, t) => (!u.enabled ? 'disabled' : u.expires_at <= t ? 'expired' : u.packs_used >= u.pack_limit ? 'exhausted' : 'active');
 const RESERVING = "('queued','analyzing','waiting_keys','plan_ready')";
@@ -450,20 +569,29 @@ async function publicInfo(env) {
   return { telegram_id: id, telegram_link: link, training_url, telegram_pack_bot,
     telegram_pack_bot_link: telegram_pack_bot ? `https://t.me/${telegram_pack_bot}?start=pack` : '' };
 }
+// Wildcard-DNS services resolve any "<ip>.nip.io"-style name to that IP, which would defeat IP-literal checks.
+const WILDCARD_DNS = /(?:^|\.)(?:nip\.io|sslip\.io|xip\.io|traefik\.me|localtest\.me|lvh\.me|vcap\.me|lacolhost\.com|localhost\.run|ngrok\.io|ngrok-free\.app|trycloudflare\.com)$/;
 const okBase = (v) => {
   if (!v) return true;
   try {
-    const u = new URL(String(v));
-    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const raw = String(v);
+    if (raw.length > 200 || raw.includes('\\') || /[\s\u0000-\u001f\u007f]/.test(raw)) return false;
+    const u = new URL(raw);
+    // A trailing dot ("localhost.", "127.0.0.1.") is a valid absolute hostname; strip it before every check.
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
     // Custom provider URLs are an admin feature, but never allow obvious local,
     // private-network, metadata, or non-public IP-literal destinations.
     const ipLiteral = host.includes(':') || /^(?:\d{1,3}\.){3}\d{1,3}$/.test(host);
-    const blockedHost = !host.includes('.') || host === 'localhost' ||
-      /\.(?:localhost|local|internal|test|invalid|example|onion)$/.test(host) ||
+    const labels = host.split('.');
+    const tld = labels[labels.length - 1] || '';
+    const validTld = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/.test(tld);   // rejects numeric / odd TLDs such as "1.2.3.4.5"
+    const blockedHost = labels.length < 2 || !validTld || host === 'localhost' ||
+      /\.(?:localhost|local|localdomain|lan|home|corp|intranet|internal|private|test|invalid|example|onion|arpa)$/.test(host) ||
+      WILDCARD_DNS.test(host) ||
       ['metadata.google.internal', 'metadata', 'instance-data'].includes(host);
     return u.protocol === 'https:' && !!host && !ipLiteral && !blockedHost &&
       !u.username && !u.password && !u.search && !u.hash &&
-      (!u.port || u.port === '443') && String(v).length <= 200;
+      (!u.port || u.port === '443');
   } catch { return false; }
 };
 function isTelegramLink(value) {
@@ -503,6 +631,42 @@ async function readJson(req, maxBytes) {
   return j;
 }
 const str = (v, n) => String(v ?? '').slice(0, n);
+// Read a binary request body with a hard cap while streaming (a chunked body without Content-Length cannot exhaust memory).
+async function readBytes(req, maxBytes) {
+  const reader = req.body?.getReader();
+  if (!reader) return new Uint8Array(0);
+  const parts = []; let n = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    n += value.length;
+    if (n > maxBytes) { reader.cancel().catch(() => {}); return null; }
+    parts.push(value);
+  }
+  const out = new Uint8Array(n); let o = 0; for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+// Server-side sanity check of a .tgs (gzip'd Lottie JSON): real gzip, bounded inflated size (zip-bomb guard),
+// JSON object that looks like a Lottie animation. Telegram still makes the final format decision.
+const TGS_MAX_INFLATED = 4_000_000;
+async function inspectTgs(u8) {
+  if (u8.length < 18 || u8[0] !== 0x1f || u8[1] !== 0x8b) return 'GZIP نیست';
+  const chunks = []; let total = 0;
+  try {
+    const reader = new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > TGS_MAX_INFLATED) { reader.cancel().catch(() => {}); return 'حجم بازشده فایل بیش از حد مجاز است'; }
+      chunks.push(value);
+    }
+  } catch { return 'فایل GZIP خراب است'; }
+  const all = new Uint8Array(total); let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
+  const text = dec.decode(all);
+  if (!/^\s*\{/.test(text) || !text.includes('"layers"')) return 'ساختار Lottie ندارد';
+  return '';
+}
 const GATED = [/^\/app\.js$/, /^\/lib\//, /^\/vendor\//];
 
 // ---------- Telegram custom-emoji packer ----------
@@ -512,7 +676,7 @@ function isTelegramBotTokenFormat(token) {
   return /^[0-9]{5,}:[A-Za-z0-9_-]{20,}$/.test(String(token ?? '').trim());
 }
 // Identifies the code that is really deployed (shown in the admin panel and GET /api/admin/settings).
-const BUILD_ID = 'tgpack-2026-12-07.12-inline-finalize-replace-ui';
+const BUILD_ID = 'tgpack-2026-12-07.14-download-scale-retry';
 const BOT_USERNAME_RE = /^[A-Za-z0-9_]{5,32}$/;
 // Single source of truth for "is the pack bot configured?". Offline only (no Telegram call):
 // encrypted token row exists, ENC_KEY decrypts it, the token format is valid, username is valid.
@@ -522,7 +686,7 @@ async function packBotLocalState(env) {
   if (!encrypted) return { status: 'not_configured', username };
   if (!env.ENC_KEY) return { status: 'enc_key_missing', username };
   let token;
-  try { token = await decrypt(env, encrypted); } catch { return { status: 'enc_key_mismatch', username }; }
+  try { token = await decrypt(env, encrypted, 'bot-token'); } catch { return { status: 'enc_key_mismatch', username }; }
   if (!isTelegramBotTokenFormat(token)) return { status: 'token_format_invalid', username };
   if (!BOT_USERNAME_RE.test(username)) return { status: 'username_invalid', username };
   return { status: 'ready', username, token };
@@ -545,13 +709,48 @@ async function tgPackCall(env, token, method, body) {
     const err = new Error('پاسخ نامعتبر از تلگرام دریافت شد.'); err.network = true; throw err;
   }
   if (!data.ok) {
-    const err = new Error(String(data.description || 'خطای تلگرام').slice(0, 350));
+    const err = new Error(redact(env, String(data.description || 'خطای تلگرام'), [token]).slice(0, 350));
     err.telegramCode = data.error_code;
     if (data.error_code === 429) err.retryAfter = Number(data.parameters?.retry_after || 5);
     if (data.error_code >= 500) err.network = true;
     throw err;
   }
   return data.result;
+}
+// Download one file through the bot. The token only appears in the outbound URL; the redirect is never followed,
+// the path returned by Telegram is validated, and the size is capped while streaming.
+async function tgDownloadFile(env, token, fileId) {
+  const info = await tgPackCall(env, token, 'getFile', new URLSearchParams({ file_id: String(fileId) }));
+  const fp = String(info?.file_path || '');
+  if (!/^[A-Za-z0-9_\-./]{1,200}$/.test(fp) || fp.includes('..') || fp.startsWith('/')) throw new Error('invalid file path');
+  let r;
+  try {
+    r = await fetch(`https://api.telegram.org/file/bot${token}/${fp}`, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(20000),
+    });
+  } catch {
+    const err = new Error('download failed');
+    err.network = true;
+    throw err;
+  }
+  if (r.status === 429) {
+    const err = new Error('Telegram file download is rate limited');
+    err.retryAfter = Math.max(1, Number(r.headers.get('retry-after') || 5));
+    throw err;
+  }
+  if (!r.ok) {
+    const err = new Error('download failed');
+    if (r.status >= 500) err.network = true;
+    throw err;
+  }
+  // Telegram animated TGS files are limited to 64 KiB. Enforce the real format
+  // limit while streaming, then validate the gzip/Lottie payload before returning it.
+  const bytes = await readBytes(r, 65536);
+  if (!bytes || bytes.length < 18) throw new Error('invalid size');
+  const invalidTgs = await inspectTgs(bytes);
+  if (invalidTgs) throw new Error('invalid TGS payload');
+  return bytes;
 }
 async function getPackJob(env, id) {
   return env.DB.prepare('SELECT * FROM tg_pack_jobs WHERE id=?').bind(id).first();
@@ -720,11 +919,17 @@ async function finalizePackWithoutReplacement(env, token, job, callbackQuery) {
   if (latest?.status === 'finalized') await sendFinalizedPackLink(env, token, latest);
 }
 async function handleTelegramPackWebhook(req, env) {
+  // Cheap rejections first: an unauthenticated caller must not be able to make the Worker do database work for free.
+  const supplied = String(req.headers.get('x-telegram-bot-api-secret-token') || '');
+  const badKey = 'twf:' + ip(req);
+  const recentBad = Number((await env.DB.prepare('SELECT n FROM rl WHERE k=? AND reset_at>?').bind(badKey, now()).first())?.n || 0);
+  if (recentBad >= 20) return json({ error: 'too many attempts' }, 429);
+  const deny = async (why) => { await rlHit(env, badKey, 600); await secEvent(env, req, 'webhook_rejected', '', why); return json({ error: 'unauthorized' }, 401); };
+  if (!/^[a-f0-9]{64}$/.test(supplied)) return deny('missing or malformed secret header');
   const botState = await packBotLocalState(env);
   if (botState.status !== 'ready') return json({ error: 'bot unavailable' }, 503);
-  const supplied = String(req.headers.get('x-telegram-bot-api-secret-token') || '');
   const expected = await telegramPackWebhookSecret(env, botState.token);
-  if (!supplied || !safeEq(supplied, expected)) return json({ error: 'unauthorized' }, 401);
+  if (!safeEq(supplied, expected)) return deny('wrong secret');
   let update;
   try { update = await readJson(req, 16000); } catch { return json({ ok: true }); }
   const q = update?.callback_query;
@@ -732,6 +937,7 @@ async function handleTelegramPackWebhook(req, env) {
   if (!q || !match) return json({ ok: true });
   const job = await getPackJob(env, match[1]);
   if (!job || String(q.from?.id ?? '') !== String(job.telegram_uid) || job.bot_username !== botState.username) {
+    await secEvent(env, req, 'webhook_callback_not_owner', '', job ? 'callback from a different Telegram account' : 'unknown pack id');
     try { await tgPackCall(env, botState.token, 'answerCallbackQuery', new URLSearchParams({ callback_query_id: String(q.id || ''), text: 'این دکمه متعلق به حساب شما نیست یا دیگر معتبر نیست.', show_alert: 'true' })); } catch {}
     return json({ ok: true });
   }
@@ -789,7 +995,7 @@ async function processTelegramPack(env, id) {
     .bind('در حال اتصال به تلگرام…', t, id, t - 90).run();
   if (!claim.meta?.changes) return;
   let token;
-  try { token = await decrypt(env, job.token_enc); }
+  try { token = await decrypt(env, job.token_enc, 'bot-token'); }
   catch { await env.DB.prepare("UPDATE tg_pack_jobs SET status='failed',error=?,updated_at=? WHERE id=?")
     .bind('کلید رمزنگاری ENC_KEY با زمان ذخیره توکن مطابقت ندارد؛ توکن ربات را دوباره در پنل مدیریت ثبت کن.', now(), id).run(); return; }
 
@@ -953,7 +1159,7 @@ async function handle(req, env) {
     let bad = !!site && !['same-origin', 'none'].includes(site);
     if (!origin) bad = true;
     else { try { bad ||= new URL(origin).origin !== url.origin; } catch { bad = true; } }
-    if (bad) return json({ error: 'forbidden' }, 403);
+    if (bad) { await secEvent(env, req, 'csrf_blocked', '', `${m} ${path} origin=${String(origin || '').slice(0, 80)} site=${site || ''}`); return json({ error: 'forbidden' }, 403); }
   }
   const gated = GATED.some((re) => re.test(path));
   if ((path.startsWith('/api/') && path !== '/api/public') || gated) {
@@ -982,26 +1188,36 @@ async function handle(req, env) {
     const name = str(b.username, 40).trim().toLowerCase();
     const pass = str(b.password, 200);
     if (!name || !pass) return json({ error: 'نام کاربری و رمز را وارد کن' }, 400);
-    // every attempt is counted first (atomically); a correct login gives its attempt back
-    const kIp = 'ulf:' + ip(req), kName = 'ulf:u:' + name;
-    if ((await rlHit(env, kIp, 900)) > 40 || (await rlHit(env, kName, 900)) > 8) return json({ error: 'تلاش‌های زیاد؛ چند دقیقه بعد دوباره امتحان کن' }, 429);
+    // Three atomic counters, each hit BEFORE the password is checked (parallel requests cannot slip through):
+    //  per IP (never refunded, so a login of your own account cannot "pay back" password-spraying attempts),
+    //  per IP+account and per account (both refunded after a correct password, so the real owner is not locked out by an attacker).
+    const kIp = 'ulf:' + ip(req), kIpName = 'ulf:in:' + ip(req) + ':' + name, kName = 'ulf:u:' + name;
+    const limited = async () => { await secEvent(env, req, 'login_rate_limited', name); return json({ error: 'تلاش‌های زیاد؛ چند دقیقه بعد دوباره امتحان کن' }, 429); };
+    if ((await rlHit(env, kIp, 900)) > 120) return limited();
+    if ((await rlHit(env, kIpName, 900)) > 8 || (await rlHit(env, kName, 3600)) > 40) return limited();
     const u = await env.DB.prepare('SELECT * FROM users WHERE username=?').bind(name).first();
     const good = u ? await verifyPassword(env, pass, u.pass_hash) : (await hashPassword(env, pass, DUMMY_SALT), false);
-    if (!good) return json({ error: 'نام کاربری یا رمز اشتباه است' }, 401);
-    await rlRefund(env, kIp); await rlRefund(env, kName);
+    if (!good) { await secEvent(env, req, 'login_failed', name); return json({ error: 'نام کاربری یا رمز اشتباه است' }, 401); }
+    await rlRefund(env, kIpName); await rlRefund(env, kName);
     if (!u.enabled) return json({ error: STATUS_MSG.disabled, code: 'disabled' }, 403);
     if (Number(u.expires_at) <= now()) return json({ error: STATUS_MSG.expired, code: 'expired' }, 403);
-    // Upgrade older valid hashes after successful login; existing p1$ hashes remain readable.
+    // Upgrade older valid hashes (or hashes made under ENC_KEY_PREVIOUS) after a successful login; p1$ hashes remain readable.
     const storedIterations = Number(String(u.pass_hash || '').split('$')[1] || 0);
-    if (storedIterations > 0 && storedIterations < PBKDF2_ITER) {
+    if ((storedIterations > 0 && storedIterations < PBKDF2_ITER) || good === 'previous') {
       u.pass_hash = await hashPassword(env, pass);
       await env.DB.prepare('UPDATE users SET pass_hash=?, last_login=? WHERE id=?').bind(u.pass_hash, now(), u.id).run();
     } else {
       await env.DB.prepare('UPDATE users SET last_login=? WHERE id=?').bind(now(), u.id).run();
     }
-    return json({ ok: true }, 200, { 'set-cookie': setCookie(USR_COOKIE, await makeUserSession(env, u), USER_SESSION_SEC) });
+    // Session fixation defence: discard whatever token the client already presented and always issue a new one.
+    await revokeSessionCookie(req, env, USR_COOKIE);
+    const token = await createSession(env, 'user', u.id, USER_SESSION_SEC, 10);
+    return json({ ok: true }, 200, { 'set-cookie': setCookie(USR_COOKIE, token, USER_SESSION_SEC) });
   }
-  if (path === '/api/auth/logout' && m === 'POST') return json({ ok: true }, 200, { 'set-cookie': setCookie(USR_COOKIE, '', 0) });
+  if (path === '/api/auth/logout' && m === 'POST') {
+    await revokeSessionCookie(req, env, USR_COOKIE);
+    return json({ ok: true }, 200, { 'set-cookie': setCookie(USR_COOKIE, '', 0) });
+  }
   if (path === '/api/me' && m === 'GET') {
     const u = await getUser(req, env);
     if (!u) return AUTH_ERR();
@@ -1033,7 +1249,10 @@ async function handle(req, env) {
     const u = await getUser(req, env);
     if (!u) return AUTH_ERR();
     if (userStatus(u, now()) !== 'active') return json({ error: STATUS_MSG[userStatus(u, now())] || 'حساب فعال نیست' }, 403);
-    if (!(await rateLimit(env, 'tgpack:create:' + u.id, 20, 3600))) return json({ error: 'تعداد درخواست ساخت پک زیاد است؛ کمی بعد دوباره تلاش کن.' }, 429);
+    if (!(await rateLimit(env, 'tgpack:create:' + u.id, 20, 3600)) || !(await rateLimit(env, 'tgpack:createip:' + ip(req), 60, 3600))) return json({ error: 'تعداد درخواست ساخت پک زیاد است؛ کمی بعد دوباره تلاش کن.' }, 429);
+    // Bounded concurrency per account: each open pack can hold up to 200 files in D1.
+    const openPacks = Number((await env.DB.prepare("SELECT COUNT(*) AS n FROM tg_pack_jobs WHERE user_id=? AND status IN ('uploading','queued','processing','finalizing')").bind(u.id).first())?.n || 0);
+    if (openPacks >= 5) return json({ error: 'چند پک هم‌زمان در حال ساخت است؛ صبر کن تا یکی تمام شود و دوباره تلاش کن.' }, 429);
     const botTokenEnc = await getSetting(env, 'telegram_pack_bot_token_enc', '');
     const botUsername = String(await getSetting(env, 'telegram_pack_bot_username', '')).trim();
     if (!botTokenEnc || !/^[A-Za-z0-9_]{5,32}$/.test(botUsername)) return json({ error: 'ربات پک‌ساز هنوز توسط مدیر تنظیم نشده است.' }, 503);
@@ -1048,7 +1267,7 @@ async function handle(req, env) {
     const source = await env.DB.prepare("SELECT id FROM jobs WHERE id=? AND user_id=? AND status='plan_ready' AND counted=1").bind(sourceId, u.id).first();
     if (!source) return json({ error: 'پک خروجی پیدا نشد یا متعلق به حساب شما نیست.' }, 404);
     let token;
-    try { token = await decrypt(env, botTokenEnc); } catch { return json({ error: 'کلید ENC_KEY با توکن ذخیره‌شده سازگار نیست؛ مدیر باید توکن ربات را دوباره ثبت کند.' }, 503); }
+    try { token = await decrypt(env, botTokenEnc, 'bot-token'); } catch { return json({ error: 'کلید ENC_KEY با توکن ذخیره‌شده سازگار نیست؛ مدیر باید توکن ربات را دوباره ثبت کند.' }, 503); }
     try {
       const meBot = await tgPackCall(env, token, 'getMe');
       if (meBot.username !== botUsername) return json({ error: 'تنظیمات ربات تغییر کرده است؛ مدیر باید توکن را دوباره ذخیره کند.' }, 503);
@@ -1063,7 +1282,7 @@ async function handle(req, env) {
       } else if (e?.telegramCode === 401) {
         return json({ error: 'توکن ربات معتبر نیست؛ مدیر باید توکن را دوباره ثبت کند.' }, 503);
       } else {
-        return json({ error: `تلگرام درخواست را رد کرد: ${String(e?.message || '').slice(0, 160)}` }, 503);
+        return json({ error: `تلگرام درخواست را رد کرد: ${redact(env, String(e?.message || ''), [token]).slice(0, 160)}` }, 503);
       }
     }
     const siteUrl = url.origin;
@@ -1094,7 +1313,7 @@ async function handle(req, env) {
     }
     if (action === 'files' && m === 'POST') {
       if (owned.status !== 'uploading') return json({ error: 'آپلود فایل‌ها بسته شده است.' }, 409);
-      if (!(await rateLimit(env, 'tgpack:upload:' + u.id, 1200, 3600))) return json({ error: 'تعداد آپلودها بیش از حد مجاز است.' }, 429);
+      if (!(await rateLimit(env, 'tgpack:upload:' + u.id, 1200, 3600)) || !(await rateLimit(env, 'tgpack:uploadip:' + ip(req), 6000, 3600))) return json({ error: 'تعداد آپلودها بیش از حد مجاز است.' }, 429);
       const idx = Number(new URL(req.url).searchParams.get('idx'));
       const name = cleanUploadName(new URL(req.url).searchParams.get('name'));
       // Content-Length is not guaranteed to be exposed for browser Fetch uploads.
@@ -1107,23 +1326,29 @@ async function handle(req, env) {
       if (new URL(req.url).searchParams.get('skip') === '1') {
         const b = await readJson(req, 1200);
         const reason = str(b.reason, 260).trim() || 'فایل در بررسی اولیه TGS نامعتبر تشخیص داده شد.';
-        await env.DB.prepare(`INSERT INTO tg_pack_files (id,pack_id,user_id,idx,name,size,data,status,error)
-          VALUES(?,?,?,?,?,0,NULL,'skipped',?) ON CONFLICT(pack_id,idx) DO UPDATE SET name=excluded.name,size=0,data=NULL,status='skipped',error=excluded.error`)
-          .bind(uid(), id, u.id, idx, name, reason).run();
+        const skipIns = await env.DB.prepare(`INSERT INTO tg_pack_files (id,pack_id,user_id,idx,name,size,data,status,error)
+          SELECT ?,?,?,?,?,0,NULL,'skipped',? WHERE EXISTS (SELECT 1 FROM tg_pack_jobs WHERE id=? AND user_id=? AND status='uploading')
+          ON CONFLICT(pack_id,idx) DO UPDATE SET name=excluded.name,size=0,data=NULL,status='skipped',error=excluded.error`)
+          .bind(uid(), id, u.id, idx, name, reason, id, u.id).run();
+        if (!skipIns.meta?.changes) return json({ error: 'آپلود فایل‌ها بسته شده است.' }, 409);
         return json({ ok: true, skipped: true });
       }
-      const bytes = await req.arrayBuffer();
-      if (bytes.byteLength < 2 || bytes.byteLength > 65536) return json({ error: 'حجم فایل TGS معتبر نیست.' }, 413);
-      const u8 = new Uint8Array(bytes);
+      const u8 = await readBytes(req, 65536);
+      if (!u8 || u8.length < 2) return json({ error: 'حجم فایل TGS معتبر نیست.' }, 413);
       if (u8[0] !== 0x1f || u8[1] !== 0x8b) return json({ error: 'فایل TGS معتبر نیست (GZIP نیست).' }, 400);
-      await env.DB.prepare(`INSERT INTO tg_pack_files (id,pack_id,user_id,idx,name,size,data,status)
-        VALUES(?,?,?,?,?,?,?,'pending') ON CONFLICT(pack_id,idx) DO UPDATE SET name=excluded.name,size=excluded.size,data=excluded.data,status='pending',error=''`)
-        .bind(uid(), id, u.id, idx, name, bytes.byteLength, b64(bytes)).run();
+      const bad = await inspectTgs(u8);
+      if (bad) return json({ error: `فایل TGS معتبر نیست (${bad}).` }, 400);
+      // The status check is part of the write itself, so an upload racing with /start can never modify a queued pack.
+      const ins = await env.DB.prepare(`INSERT INTO tg_pack_files (id,pack_id,user_id,idx,name,size,data,status)
+        SELECT ?,?,?,?,?,?,?,'pending' WHERE EXISTS (SELECT 1 FROM tg_pack_jobs WHERE id=? AND user_id=? AND status='uploading')
+        ON CONFLICT(pack_id,idx) DO UPDATE SET name=excluded.name,size=excluded.size,data=excluded.data,status='pending',error=''`)
+        .bind(uid(), id, u.id, idx, name, u8.length, b64(u8), id, u.id).run();
+      if (!ins.meta?.changes) return json({ error: 'آپلود فایل‌ها بسته شده است.' }, 409);
       return json({ ok: true });
     }
     if (action === 'replace' && m === 'POST') {
       if (!['done', 'needs_replacement'].includes(owned.status)) return json({ error: 'در حال حاضر امکان جایگزینی فایل وجود ندارد.' }, 409);
-      if (!(await rateLimit(env, 'tgpack:upload:' + u.id, 1200, 3600))) return json({ error: 'تعداد آپلودها بیش از حد مجاز است.' }, 429);
+      if (!(await rateLimit(env, 'tgpack:upload:' + u.id, 1200, 3600)) || !(await rateLimit(env, 'tgpack:uploadip:' + ip(req), 6000, 3600))) return json({ error: 'تعداد آپلودها بیش از حد مجاز است.' }, 429);
       const idx = Number(new URL(req.url).searchParams.get('idx'));
       const name = cleanUploadName(new URL(req.url).searchParams.get('name'));
       if (!Number.isInteger(idx) || idx < 0 || idx >= 200 || !/\.tgs$/i.test(name)) return json({ error: 'نام یا شماره فایل معتبر نیست.' }, 400);
@@ -1131,15 +1356,16 @@ async function handle(req, env) {
       if (!file || file.status !== 'skipped') return json({ error: 'این فایل در فهرست فایل‌های قابل جایگزینی نیست.' }, 409);
       const declaredSize = req.headers.get('content-length');
       if (declaredSize !== null && (!/^\d+$/.test(declaredSize) || Number(declaredSize) > 65536)) return json({ error: 'هر فایل TGS باید حداکثر ۶۴ کیلوبایت باشد.' }, 413);
-      const bytes = await req.arrayBuffer();
-      if (bytes.byteLength < 2 || bytes.byteLength > 65536) return json({ error: 'حجم فایل TGS معتبر نیست.' }, 413);
-      const u8 = new Uint8Array(bytes);
+      const u8 = await readBytes(req, 65536);
+      if (!u8 || u8.length < 2) return json({ error: 'حجم فایل TGS معتبر نیست.' }, 413);
       if (u8[0] !== 0x1f || u8[1] !== 0x8b) return json({ error: 'فایل جایگزین TGS معتبر نیست (GZIP نیست).' }, 400);
+      const badRepl = await inspectTgs(u8);
+      if (badRepl) return json({ error: `فایل جایگزین TGS معتبر نیست (${badRepl}).` }, 400);
       const replaceWrite = await env.DB.prepare(
         `UPDATE tg_pack_files SET name=?,size=?,data=?,status='pending',error=''
          WHERE pack_id=? AND user_id=? AND idx=? AND status='skipped'
            AND EXISTS (SELECT 1 FROM tg_pack_jobs WHERE id=? AND user_id=? AND status IN ('done','needs_replacement'))`
-      ).bind(name, bytes.byteLength, b64(bytes), id, u.id, idx, id, u.id).run();
+      ).bind(name, u8.length, b64(u8), id, u.id, idx, id, u.id).run();
       if (!replaceWrite.meta?.changes) return json({ error: 'این فایل دیگر قابل جایگزینی نیست؛ وضعیت پک را تازه‌سازی کن.' }, 409);
       await env.DB.prepare("UPDATE tg_pack_jobs SET status='queued',error='',progress=?,inflight_idx=NULL,inflight_count=NULL,updated_at=? WHERE id=? AND user_id=? AND status IN ('done','needs_replacement')")
         .bind(`فایل جایگزین «${name.slice(0, 50)}» در صف ارسال است.`, now(), id, u.id).run();
@@ -1166,6 +1392,64 @@ async function handle(req, env) {
       catch { await env.DB.prepare("UPDATE tg_pack_jobs SET status='uploading',updated_at=? WHERE id=?").bind(now(), id).run(); return json({ error: 'صف پردازش در دسترس نیست؛ دوباره تلاش کن.' }, 503); }
       return json({ ok: true, total: count });
     }
+  }
+
+  // ---- download an emoji pack by its Telegram link (read-only; the bot token never leaves the Worker) ----
+  // /info lists the pack; /files returns up to 8 files per call so each request stays far below Workers' subrequest limit.
+  if ((path === '/api/emoji-download/info' || path === '/api/emoji-download/files') && m === 'POST') {
+    const u = await getUser(req, env);
+    if (!u) return AUTH_ERR();
+    const isInfo = path.endsWith('/info');
+    const [maxUser, maxIp] = isInfo ? [40, 150] : [600, 2000];
+    if (!(await rateLimit(env, (isInfo ? 'dlinfo:' : 'dlfiles:') + u.id, maxUser, 3600)) || !(await rateLimit(env, (isInfo ? 'dlinfoip:' : 'dlfilesip:') + ip(req), maxIp, 3600))) {
+      return json({ error: 'تعداد درخواست دانلود زیاد است؛ کمی بعد دوباره تلاش کن.', retry_after: 60 }, 429, { 'retry-after': '60' });
+    }
+    const bot = await packBotLocalState(env);
+    if (bot.status !== 'ready') return json({ error: 'دانلود پک هنوز توسط مدیر فعال نشده است.' }, 503);
+    const b = await readJson(req, 2000);
+    const parsed = parseAnyPackName(b.link ?? b.pack);
+    if (!parsed.ok) return json({ error: parsed.error }, 400);
+    let set;
+    try { set = await tgPackCall(env, bot.token, 'getStickerSet', new URLSearchParams({ name: parsed.name })); }
+    catch (e) {
+      if (/STICKERSET_INVALID|stickerset not found|not found/i.test(String(e?.message))) return json({ error: 'پکی با این لینک پیدا نشد؛ لینک را دوباره از تلگرام کپی کن.' }, 404);
+      if (e?.retryAfter) {
+        const retryAfter = Math.max(1, Math.min(7200, Number(e.retryAfter) || 5));
+        return json({ error: 'تلگرام موقتاً محدودیت گذاشته است.', retry_after: retryAfter }, 429, { 'retry-after': String(retryAfter) });
+      }
+      if (e?.network) return json({ error: 'ارتباط با تلگرام موقتاً قطع شد؛ دوباره تلاش کن.', retry_after: 5 }, 503, { 'retry-after': '5' });
+      return json({ error: 'دریافت اطلاعات پک از تلگرام ناموفق بود؛ کمی بعد دوباره تلاش کن.' }, 502);
+    }
+    const stickers = (Array.isArray(set?.stickers) ? set.stickers : []).slice(0, 200);
+    const downloadable = (st) => st && st.is_animated === true && typeof st.file_id === 'string';
+    if (isInfo) {
+      const items = stickers.map((st, i) => ({ i, emoji: String(st?.emoji || '').slice(0, 8), ok: downloadable(st) }));
+      return json({ name: parsed.name, title: str(set?.title, 128), total: stickers.length, downloadable: items.filter((x) => x.ok).length, items });
+    }
+    const wanted = [...new Set((Array.isArray(b.indices) ? b.indices : []).map(Number))].filter((n) => Number.isInteger(n) && n >= 0 && n < stickers.length).slice(0, 8);
+    if (!wanted.length) return json({ error: 'شماره فایل‌ها معتبر نیست.' }, 400);
+    const files = [];
+    for (const i of wanted) {
+      if (!downloadable(stickers[i])) { files.push({ i, ok: false, error: 'این ایموجی انیمیشنی (TGS) نیست.' }); continue; }
+      try {
+        const bytes = await tgDownloadFile(env, bot.token, stickers[i].file_id);
+        if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) throw new Error('not a TGS file');
+        files.push({ i, ok: true, data: b64(bytes) });
+      } catch (e) {
+        if (e?.retryAfter) {
+          files.push({
+            i, ok: false, retryable: true,
+            retry_after: Math.max(1, Math.min(7200, Number(e.retryAfter) || 5)),
+            error: 'تلگرام موقتاً محدودیت گذاشته است.',
+          });
+        } else if (e?.network) {
+          files.push({ i, ok: false, retryable: true, retry_after: 5, error: 'ارتباط موقت با تلگرام قطع شد.' });
+        } else {
+          files.push({ i, ok: false, retryable: false, error: 'فایل از تلگرام قابل دریافت یا معتبر نبود.' });
+        }
+      }
+    }
+    return json({ files });
   }
 
   // ---- per-user saved colors (strictly scoped to the authenticated account) ----
@@ -1209,7 +1493,7 @@ async function handle(req, env) {
     if (!u) return AUTH_ERR();
     const t0 = now(), st = userStatus(u, t0);
     if (st !== 'active') return json({ error: STATUS_MSG[st] || 'اجازه‌ی استفاده نداری', code: st }, 403);
-    if (!(await rateLimit(env, 'jobreq:' + u.id, 60, 3600))) return json({ error: 'تعداد درخواست زیاد است؛ کمی بعد امتحان کن' }, 429);
+    if (!(await rateLimit(env, 'jobreq:' + u.id, 60, 3600)) || !(await rateLimit(env, 'jobreqip:' + ip(req), 300, 3600))) return json({ error: 'تعداد درخواست زیاد است؛ کمی بعد امتحان کن' }, 429);
     const b = await readJson(req, 1_500_000);
     const colorOnly = b?.request?.color_only === true;
     const rawCands = b?.summary?.candidates;
@@ -1261,6 +1545,7 @@ async function handle(req, env) {
         SELECT ?,?,?,?,?,?,?,?,?,0 WHERE EXISTS (
           SELECT 1 FROM users u WHERE u.id=? AND u.enabled=1 AND u.expires_at>?
           AND u.packs_used + (SELECT COUNT(*) FROM jobs j WHERE j.user_id=u.id AND j.counted=0 AND j.status IN ${RESERVING}) < u.pack_limit
+          AND (SELECT COUNT(*) FROM jobs j2 WHERE j2.user_id=u.id) < 100
         )`)
         .bind(id, 'queued', 'queued', JSON.stringify(request), JSON.stringify(summary), JSON.stringify(images), t, t, u.id, u.id, t).run();
     } catch (e) {
@@ -1272,6 +1557,9 @@ async function handle(req, env) {
       await rlRefund(env, userJobKey); await rlRefund(env, day);
       const fresh = await env.DB.prepare('SELECT * FROM users WHERE id=?').bind(u.id).first();
       const status = fresh ? userStatus(fresh, now()) : 'disabled';
+      if (status === 'active' && Number((await env.DB.prepare('SELECT COUNT(*) AS n FROM jobs WHERE user_id=?').bind(u.id).first())?.n || 0) >= 100) {
+        return json({ error: 'تعداد کارهای ذخیره‌شده‌ی حساب به سقف رسیده است؛ کارهای قدیمی را حذف کن یا تا پاک‌شدن خودکار (۲۴ ساعت) صبر کن.', code: 'too_many_jobs' }, 429);
+      }
       return json({ error: STATUS_MSG[status] || STATUS_MSG.exhausted, code: status === 'active' ? 'exhausted' : status }, 403);
     }
     let queuePending = false;
@@ -1361,17 +1649,77 @@ async function handle(req, env) {
   }
 
   // ---- admin ----
+  // Optional Cloudflare Access gate (fails closed once configured). Applies to EVERY admin API route, login included.
+  if (path.startsWith('/api/admin/') && !(await accessAllows(req, env))) {
+    await secEvent(env, req, 'admin_access_denied', '', path);
+    return json({ error: 'forbidden' }, 403);
+  }
   if (path === '/api/admin/login' && m === 'POST') {
-    const kIp = 'alf:' + ip(req);
-    if ((await rlHit(env, kIp, 900)) > 8) return json({ error: 'too many attempts' }, 429);
+    // Per-IP limit plus a global ceiling (distributed guessing); both are returned only after a correct password.
+    const kIp = 'alf:' + ip(req), kAll = 'alf:all';
+    const limited = async () => { await secEvent(env, req, 'admin_login_rate_limited'); return json({ error: 'too many attempts' }, 429); };
+    if ((await rlHit(env, kIp, 900)) > 8) return limited();
+    if ((await rlHit(env, kAll, 3600)) > 100) return limited();
     const b = await readJson(req, 2000).catch(() => ({}));
-    if (!(await secretEq(String(b.password || ''), env.ADMIN_PASSWORD))) return json({ error: 'wrong password' }, 401);
-    await rlRefund(env, kIp);
-    return json({ ok: true }, 200, { 'set-cookie': setCookie(ADM_COOKIE, await makeSession(env), 12 * 3600) });
+    if (!(await secretEq(String(b.password || ''), env.ADMIN_PASSWORD))) { await secEvent(env, req, 'admin_login_failed'); return json({ error: 'wrong password' }, 401); }
+    await rlRefund(env, kIp); await rlRefund(env, kAll);
+    await revokeSessionCookie(req, env, ADM_COOKIE);   // fixation defence
+    const token = await createSession(env, 'admin', await adminOwner(env), ADMIN_SESSION_SEC, 5);
+    await secEvent(env, req, 'admin_login_ok');
+    return json({ ok: true }, 200, { 'set-cookie': setCookie(ADM_COOKIE, token, ADMIN_SESSION_SEC) });
   }
   if (path.startsWith('/api/admin/')) {
-    if (!(await isAdmin(req, env))) return json({ error: 'unauthorized' }, 401);
-    if (path === '/api/admin/logout' && m === 'POST') return json({ ok: true }, 200, { 'set-cookie': setCookie(ADM_COOKIE, '', 0) });
+    if (!(await isAdmin(req, env))) { if (m !== 'GET') await secEvent(env, req, 'admin_api_unauthorized', '', `${m} ${path}`); return json({ error: 'unauthorized' }, 401); }
+    if (path === '/api/admin/logout' && m === 'POST') {
+      await revokeSessionCookie(req, env, ADM_COOKIE);
+      return json({ ok: true }, 200, { 'set-cookie': setCookie(ADM_COOKIE, '', 0) });
+    }
+    // -- security log + session revocation + key re-encryption --
+    if (path === '/api/admin/security-events' && m === 'GET') {
+      const limit = clampInt(url.searchParams.get('limit'), 1, 500, 100);
+      const { results } = await env.DB.prepare('SELECT id,ts,type,actor,ip_tag,detail FROM security_events ORDER BY id DESC LIMIT ?').bind(limit).all();
+      return json({ now: now(), events: results || [] });
+    }
+    if (path === '/api/admin/sessions/revoke' && m === 'POST') {
+      const b = await readJson(req, 500);
+      const scope = String(b.scope || '');
+      if (!['users', 'admin', 'all'].includes(scope)) return json({ error: 'scope must be users|admin|all' }, 400);
+      const del = async (kind) => Number((await env.DB.prepare('DELETE FROM sessions WHERE kind=?').bind(kind).run()).meta?.changes || 0);
+      const out = { users: 0, admin: 0 };
+      if (scope === 'users' || scope === 'all') out.users = await del('user');
+      if (scope === 'admin' || scope === 'all') out.admin = await del('admin');
+      await secEvent(env, req, 'sessions_revoked', 'admin', `scope=${scope} users=${out.users} admin=${out.admin}`);
+      return json({ ok: true, revoked: out });
+    }
+    if (path === '/api/admin/crypto/reencrypt' && m === 'POST') {
+      // Explicit, manual, non-destructive migration: every stored secret is decrypted (current key, else ENC_KEY_PREVIOUS),
+      // re-encrypted in the v2 format under the CURRENT key, verified by a decrypt round-trip and swapped in only if the row
+      // is unchanged meanwhile. A row that cannot be decrypted is reported and left exactly as it is.
+      const report = { keys: { ok: 0, failed: 0 }, bot_token: 'none', pack_jobs: { ok: 0, failed: 0 } };
+      const swap = async (oldCipher, purpose) => {
+        const plain = await decrypt(env, oldCipher, purpose);
+        const next = await encrypt(env, plain, purpose, true);
+        if ((await decrypt(env, next, purpose)) !== plain) throw new Error('round-trip mismatch');
+        return next;
+      };
+      const { results: keyRows } = await env.DB.prepare('SELECT id,key_enc FROM keys').all();
+      for (const row of keyRows || []) {
+        try { const next = await swap(row.key_enc, 'api-key'); const r = await env.DB.prepare('UPDATE keys SET key_enc=? WHERE id=? AND key_enc=?').bind(next, row.id, row.key_enc).run(); r.meta?.changes ? report.keys.ok++ : report.keys.failed++; }
+        catch { report.keys.failed++; }
+      }
+      const botEnc = String(await getSetting(env, 'telegram_pack_bot_token_enc', '')).trim();
+      if (botEnc) {
+        try { const next = await swap(botEnc, 'bot-token'); const r = await env.DB.prepare("UPDATE settings SET v=? WHERE k='telegram_pack_bot_token_enc' AND v=?").bind(next, botEnc).run(); report.bot_token = r.meta?.changes ? 'ok' : 'failed'; }
+        catch { report.bot_token = 'failed'; }
+      }
+      const { results: packRows } = await env.DB.prepare("SELECT id,token_enc FROM tg_pack_jobs WHERE status NOT IN ('failed','finalized')").all();
+      for (const row of packRows || []) {
+        try { const next = await swap(row.token_enc, 'bot-token'); const r = await env.DB.prepare('UPDATE tg_pack_jobs SET token_enc=? WHERE id=? AND token_enc=?').bind(next, row.id, row.token_enc).run(); r.meta?.changes ? report.pack_jobs.ok++ : report.pack_jobs.failed++; }
+        catch { report.pack_jobs.failed++; }
+      }
+      await secEvent(env, req, 'crypto_reencrypt', 'admin', JSON.stringify(report));
+      return json({ ok: true, report });
+    }
 
     // -- settings --
     if (path === '/api/admin/settings' && m === 'GET') {
@@ -1414,9 +1762,9 @@ async function handle(req, env) {
         catch (e) { return json({ error: 'اعتبارسنجی توکن ناموفق بود؛ اتصال تلگرام و توکن را بررسی کن.' }, 400); }
         if (!botInfo?.is_bot || !/^[A-Za-z0-9_]{5,32}$/.test(botInfo.username || '')) return json({ error: 'این توکن متعلق به ربات معتبر نیست.' }, 400);
         try {
-          const encrypted = await encrypt(env, botToken);
+          const encrypted = await encrypt(env, botToken, 'bot-token');
           // Verify the encryption round-trip before persisting anything.
-          if ((await decrypt(env, encrypted)) !== botToken) throw new Error('encryption verification failed');
+          if ((await decrypt(env, encrypted, 'bot-token')) !== botToken) throw new Error('encryption verification failed');
           stmts.push(put('telegram_pack_bot_token_enc', encrypted));
           stmts.push(put('telegram_pack_bot_username', botInfo.username));
         } catch {
@@ -1453,6 +1801,7 @@ async function handle(req, env) {
         try { await env.DB.batch(stmts); }
         catch { return json({ error: 'نوشتن در دیتابیس ناموفق بود؛ دوباره تلاش کن.', reason: 'db_write_failed', build_id: BUILD_ID }, 500); }
       }
+      await secEvent(env, req, 'admin_settings_changed', 'admin', `fields=${Object.keys(b).filter((k) => !/token/i.test(k)).join(',')}${b.telegram_pack_bot_token !== undefined ? ',bot_token_replaced' : ''}`);
       const savedPublicInfo = await publicInfo(env);
       if (b.telegram_pack_bot_token !== undefined) {
         // Verify directly against D1 (not via publicInfo): the stored token must decrypt to
@@ -1490,14 +1839,20 @@ async function handle(req, env) {
         if (/UNIQUE|constraint/i.test(String(e.message))) return json({ error: 'این نام کاربری قبلاً وجود دارد' }, 409);
         throw e;
       }
+      await secEvent(env, req, 'admin_user_created', 'admin', `user=${name}`);
       return json({ ok: true, id, username: name, password });
     }
-    mm = /^\/api\/admin\/users\/([a-f0-9]{32})(\/renew)?$/.exec(path);
+    mm = /^\/api\/admin\/users\/([a-f0-9]{32})(\/renew|\/revoke)?$/.exec(path);
     if (mm) {
       const id = mm[1];
       const u = await env.DB.prepare('SELECT * FROM users WHERE id=?').bind(id).first();
       if (!u) return json({ error: 'not found' }, 404);
-      if (mm[2] && m === 'POST') {
+      if (mm[2] === '/revoke' && m === 'POST') {
+        const r = await revokeUserSessions(env, id);
+        await secEvent(env, req, 'user_sessions_revoked', 'admin', `user=${u.username}`);
+        return json({ ok: true, revoked: Number(r.meta?.changes || 0) });
+      }
+      if (mm[2] === '/renew' && m === 'POST') {
         const t = now();
         const exp = Math.max(t, u.expires_at) + u.duration_sec;
         await env.DB.prepare('UPDATE users SET expires_at=?, packs_used=0 WHERE id=?').bind(exp, id).run();
@@ -1522,6 +1877,9 @@ async function handle(req, env) {
           set('pass_hash', await hashPassword(env, password));
         }
         if (sets.length) await env.DB.prepare(`UPDATE users SET ${sets.join(',')} WHERE id=?`).bind(...vals, id).run();
+        // A password change or a disabled account must end every existing session right now.
+        if (password !== null || b.enabled === false) await revokeUserSessions(env, id);
+        if (sets.length) await secEvent(env, req, 'admin_user_updated', 'admin', `user=${u.username} fields=${sets.map((x) => x.split('=')[0]).filter((f) => f !== 'pass_hash').join(',')}${password !== null ? ',password_reset' : ''}`);
         const fresh = await env.DB.prepare('SELECT * FROM users WHERE id=?').bind(id).first();
         return json({ ok: true, password, user: userView(fresh, now(), await inProgressOf(env, id)) });
       }
@@ -1529,11 +1887,13 @@ async function handle(req, env) {
         await env.DB.batch([
           env.DB.prepare('DELETE FROM jobs WHERE user_id=?').bind(id),
           env.DB.prepare('DELETE FROM user_colors WHERE user_id=?').bind(id),
+          env.DB.prepare("DELETE FROM sessions WHERE kind='user' AND user_id=?").bind(id),
           env.DB.prepare('DELETE FROM tg_pack_files WHERE user_id=?').bind(id),
           env.DB.prepare('DELETE FROM tg_pack_jobs WHERE user_id=?').bind(id),
           env.DB.prepare('DELETE FROM rl WHERE k IN (?,?,?)').bind('job:' + id, 'savecolor:' + id, 'ulf:u:' + u.username),
           env.DB.prepare('DELETE FROM users WHERE id=?').bind(id),
         ]);
+        await secEvent(env, req, 'admin_user_deleted', 'admin', `user=${u.username}`);
         return json({ ok: true });
       }
     }
@@ -1552,7 +1912,8 @@ async function handle(req, env) {
       if (!okBase(b.base_url)) return json({ error: 'آدرس پایه باید با https:// شروع شود' }, 400);
       const id = uid();
       await env.DB.prepare('INSERT INTO keys (id,label,provider,model,base_url,key_enc,key_tail,priority,enabled,created_at) VALUES (?,?,?,?,?,?,?,?,1,?)')
-        .bind(id, str(b.label || b.provider, 60), b.provider, str(b.model, 100), str(b.base_url, 200), await encrypt(env, String(b.key)), String(b.key).slice(-4), (b.priority === undefined ? 10 : Number(b.priority)), now()).run();
+        .bind(id, str(b.label || b.provider, 60), b.provider, str(b.model, 100), str(b.base_url, 200), await encrypt(env, String(b.key), 'api-key'), String(b.key).slice(-4), (b.priority === undefined ? 10 : Number(b.priority)), now()).run();
+      await secEvent(env, req, 'admin_key_added', 'admin', `provider=${b.provider} label=${str(b.label || b.provider, 60)}`);
       return json({ id });
     }
     mm = /^\/api\/admin\/keys\/([a-f0-9]{32})(\/test)?$/.exec(path);
@@ -1564,11 +1925,12 @@ async function handle(req, env) {
         if (!(await rateLimit(env, 'keytest:' + id, 8, 900))) return json({ error: 'تعداد تست کلید زیاد است؛ بعداً دوباره امتحان کن' }, 429);
         const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 30000);
         try {
-          const key = await decrypt(env, row.key_enc);
+          if (!okBase(row.base_url)) throw new Error('invalid provider base URL');
+          const key = await decrypt(env, row.key_enc, 'api-key');
           const out = await ADAPTERS[row.provider]({ key, model: row.model, base_url: row.base_url, signal: ctrl.signal }, { system: 'Reply with the JSON {"ok":true} only.', text: 'ping', images: [] });
           await env.DB.prepare("UPDATE keys SET cooldown_until=0, fails_in_row=0, last_error='' WHERE id=?").bind(id).run();
-          return json({ ok: true, reply: out.slice(0, 80) });
-        } catch (e) { return json({ ok: false, error: e.name === 'AbortError' ? 'زمان تست کلید تمام شد' : String(e.message).slice(0, 300) }); }
+          return json({ ok: true, reply: redact(env, out.slice(0, 80), [key]) });
+        } catch (e) { return json({ ok: false, error: e.name === 'AbortError' ? 'زمان تست کلید تمام شد' : redact(env, String(e.message)).slice(0, 300) }); }
         finally { clearTimeout(timer); }
       }
       if (m === 'PUT') {
@@ -1584,11 +1946,11 @@ async function handle(req, env) {
         for (const [f, v] of [['label', b.label], ['model', b.model], ['base_url', b.base_url], ['priority', b.priority === undefined ? undefined : Number(b.priority)], ['enabled', b.enabled === undefined ? undefined : (b.enabled ? 1 : 0)]]) {
           if (v !== undefined) { sets.push(f + '=?'); vals.push(typeof v === 'number' ? v : str(v, 200)); }
         }
-        if (typeof b.key === 'string' && b.key.trim()) { const key = b.key.trim(); sets.push('key_enc=?', 'key_tail=?', 'cooldown_until=0', 'fails_in_row=0'); vals.push(await encrypt(env, key), key.slice(-4)); }
+        if (typeof b.key === 'string' && b.key.trim()) { const key = b.key.trim(); sets.push('key_enc=?', 'key_tail=?', 'cooldown_until=0', 'fails_in_row=0'); vals.push(await encrypt(env, key, 'api-key'), key.slice(-4)); }
         if (sets.length) { const updated = await env.DB.prepare(`UPDATE keys SET ${sets.join(',')} WHERE id=?`).bind(...vals, id).run(); if (!updated.meta?.changes) return json({ error: 'not found' }, 404); }
         return json({ ok: true });
       }
-      if (m === 'DELETE') { await env.DB.prepare('DELETE FROM keys WHERE id=?').bind(id).run(); return json({ ok: true }); }
+      if (m === 'DELETE') { await env.DB.prepare('DELETE FROM keys WHERE id=?').bind(id).run(); await secEvent(env, req, 'admin_key_deleted', 'admin', `id=${id}`); return json({ ok: true }); }
     }
     return json({ error: 'not found' }, 404);
   }
@@ -1607,7 +1969,7 @@ export default {
     let res;
     try { res = await handle(req, env); }
     catch (e) {
-      if (!e.status) console.error('server error:', e && e.stack || e);
+      if (!e.status) console.error('server error:', redact(env, (e && e.stack) || e));
       res = json({ error: e.status ? e.message : 'server error' }, e.status || 500);
     }
     const h = new Headers(res.headers);
@@ -1641,13 +2003,15 @@ export default {
     // The browser separately removes the original ZIP and generated output from IndexedDB.
     await env.DB.prepare(`DELETE FROM jobs WHERE ${JOB_CREATED_SECONDS_SQL}>0 AND ${JOB_CREATED_SECONDS_SQL}<=?`).bind(t - 86400).run();
     await env.DB.prepare('DELETE FROM rl WHERE reset_at<?').bind(t).run();
+    await env.DB.prepare('DELETE FROM sessions WHERE expires_at<?').bind(t).run();
+    await env.DB.prepare('DELETE FROM security_events WHERE ts<? OR id NOT IN (SELECT id FROM security_events ORDER BY id DESC LIMIT 20000)').bind(t - 90 * 86400).run();
     // Pack jobs that are still unfinished after 3 hours are failed and the user is told in Telegram.
     const { results: stuckPacks } = await env.DB.prepare("SELECT * FROM tg_pack_jobs WHERE status IN ('queued','processing') AND updated_at<? LIMIT 10").bind(t - 3 * 3600).all();
     for (const p of stuckPacks || []) {
       const msg = 'ساخت پک بیش از حد طول کشید و متوقف شد.';
       const r = await env.DB.prepare("UPDATE tg_pack_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND status IN ('queued','processing')").bind(msg, t, p.id).run();
       if (!r.meta?.changes) continue;
-      try { await notifyPackFailed(env, await decrypt(env, p.token_enc), p, msg); } catch {}
+      try { await notifyPackFailed(env, await decrypt(env, p.token_enc, 'bot-token'), p, msg); } catch {}
     }
     // Recover an interrupted inline-button finalization. Only the owner's explicit callback
     // can put a job into finalizing; stale finalizations are completed safely here.
@@ -1659,7 +2023,7 @@ export default {
     // Retry link delivery if a Worker execution stopped after removing the old inline-button message.
     const { results: pendingFinalNotices } = await env.DB.prepare("SELECT * FROM tg_pack_jobs WHERE status='finalized' AND final_notice_sent=0 LIMIT 10").all();
     for (const p of pendingFinalNotices || []) {
-      try { await sendFinalizedPackLink(env, await decrypt(env, p.token_enc), p); }
+      try { await sendFinalizedPackLink(env, await decrypt(env, p.token_enc, 'bot-token'), p); }
       catch (e) { console.log('final pack notice retry failed', String(e?.message || e).slice(0, 120)); }
     }
     // Requeue Telegram pack jobs that were interrupted by a Worker restart.

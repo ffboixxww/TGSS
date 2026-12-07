@@ -1,4 +1,5 @@
 import { readPack, analyse, build, previewSheet, renderFrame } from './lib/pack.js';
+import { initEmojiDownload } from './lib/emoji-download.js';
 import { extractLottieColors, applyColorEditsToEntries, applyColorEditsToJson, hasColorEdits, normalizeHex, COLOR_PRESETS } from './lib/colors.js';
 
 const $ = (id) => document.getElementById(id);
@@ -236,7 +237,7 @@ function fmtRemaining(sec) {
 }
 
 // ---------- views ----------
-export function start(c) { ctx = c; enterApp(c.data).catch((e) => { console.error(e); toast('بارگذاری پنل کاربر ناموفق بود'); }); }
+export function start(c) { ctx = c; initEmojiDownload({ api: c.api, toast: c.toast }); enterApp(c.data).catch((e) => { console.error(e); toast('بارگذاری پنل کاربر ناموفق بود'); }); }
 export function stop() {
   clearInterval(tickTimer); clearInterval(retentionTimer); clearInterval(modeTimer); clearTimeout(pollTimer);
   for (const u of previewUrls.values()) URL.revokeObjectURL(u);

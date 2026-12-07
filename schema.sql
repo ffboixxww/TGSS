@@ -53,3 +53,10 @@ CREATE TABLE IF NOT EXISTS tg_pack_files (
   UNIQUE(pack_id, idx)
 );
 CREATE INDEX IF NOT EXISTS idx_tg_pack_files_pending ON tg_pack_files(pack_id, status, idx);
+
+-- Security hardening (additive; the Worker also creates these automatically).
+CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, user_id TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, last_seen INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_sessions_owner ON sessions(kind, user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_exp ON sessions(expires_at);
+CREATE TABLE IF NOT EXISTS security_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, type TEXT NOT NULL, actor TEXT DEFAULT '', ip_tag TEXT DEFAULT '', detail TEXT DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_sec_events_ts ON security_events(ts);
