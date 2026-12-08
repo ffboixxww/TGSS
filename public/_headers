@@ -8,3 +8,8 @@
   Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
 /admin.html
   X-Robots-Tag: noindex, nofollow
+  Cache-Control: no-store
+/admin.js
+  Cache-Control: no-store
+/admin
+  Cache-Control: no-store

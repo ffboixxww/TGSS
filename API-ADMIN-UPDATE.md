@@ -46,3 +46,11 @@ These tests use synthetic API responses and an in-memory SQLite database. They v
 ## V2 deployment
 
 No new database columns or secret changes are required beyond V1. Previously stored keys remain readable only with the matching encryption secret. The reveal feature does not expose Telegram bot tokens or Cloudflare environment secrets. Live deployment and browser interaction have not been tested.
+
+## V3 — key reveal 404 fix
+
+- The panel now uses `POST /api/admin/keys/reveal` with `{id,password}` in the JSON body, preserving the exact database ID (including legacy IDs). The earlier per-ID route remains available for safe path identifiers.
+- The listing advertises `key_reveal_version: 3` so that a newer panel can identify an older Worker before sending a password to an unsupported route. The admin script URL is versioned and the admin assets have no-store headers. The UI distinguishes a missing route from a missing record, wrong password and decryption failure.
+- All existing admin-session, same-origin, password re-verification, rate limits, encryption and audit protections remain in place. No schema change, credential reset or secret rotation is required.
+- Deploy the entire project (`npm run deploy` after installing dependencies if needed), including `public` assets, to the existing `tgss` Worker. Hard-refresh the admin page, open API connections and reveal a key. Do not run database initialization or regenerate ENC_KEY for this fix.
+- Local test suite: 104 passed, 0 failed (synthetic credentials and in-memory DB). Includes legacy identifiers, old and new routes, unauthorized access, wrong password, cross-origin, missing row and corrupt ciphertext. No live Cloudflare deployment or live database inspection was performed; the exact production cause of the reported 404 is unconfirmed.

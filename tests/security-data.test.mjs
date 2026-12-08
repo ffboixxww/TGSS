@@ -537,3 +537,26 @@ test('explicit reveal requires admin session, same-origin and password; returns 
   assert.ok(!logged.join('\n').includes(secret));
   assert.ok(!keyRow(k.j.id).key_enc.includes(secret));
 });
+
+test('V3 reveal works with exact legacy IDs, preserves V2 URLs and distinguishes errors', async () => {
+  const secret = 'sk-test-LEGACY-987654321012345';
+  const created = await addKey({ key: secret });
+  const legacyId = 'ACBD1234-1234-4567-89AB-123456789ABC';
+  sql.prepare('UPDATE keys SET id=? WHERE id=?').run(legacyId, created.j.id);
+  const listed = await call('/api/admin/keys', { cookie: s.admCookie });
+  assert.equal(listed.j.key_reveal_version, 3);
+  assert.ok(listed.j.keys.some(k => k.id === legacyId));
+  const reveal = (id, extra = {}) => call('/api/admin/keys/reveal', { method: 'POST', cookie: s.admCookie, body: { id, password: env.ADMIN_PASSWORD }, headers: { 'cf-connecting-ip': nextIp() }, ...extra });
+  assert.equal((await reveal(legacyId, { body: { id: legacyId, password: 'wrong' } })).status, 403);
+  assert.equal((await reveal(legacyId, { headers: { origin: 'https://evil.example' } })).status, 403);
+  assert.deepEqual((await reveal(legacyId)).j, { key: secret });
+  assert.deepEqual((await call(`/api/admin/keys/${legacyId}/reveal`, { method: 'POST', cookie: s.admCookie, body: { password: env.ADMIN_PASSWORD }, headers: { 'cf-connecting-ip': nextIp() } })).j, { key: secret });
+  assert.equal((await reveal('missing-id')).j.code, 'key_not_found');
+  assert.equal((await reveal(null)).j.code, 'invalid_key_id');
+  const opaqueId = 'legacy:key/1';
+  sql.prepare('UPDATE keys SET id=? WHERE id=?').run(opaqueId, legacyId);
+  assert.deepEqual((await reveal(opaqueId)).j, { key: secret });
+  sql.prepare('UPDATE keys SET key_enc=? WHERE id=?').run('invalid', opaqueId);
+  assert.equal((await reveal(opaqueId)).j.code, 'key_decrypt_failed');
+  sql.prepare('DELETE FROM keys WHERE id=?').run(opaqueId);
+});

@@ -1937,7 +1937,7 @@ async function handle(req, env) {
     // -- API connections --
     if (path === '/api/admin/keys' && m === 'GET') {
       const { results } = await env.DB.prepare('SELECT id,label,provider,model,base_url,endpoint_path,key_tail,priority,enabled,cooldown_until,timeout_ms,retry_count,json_mode,ok,fail,last_error,last_used FROM keys ORDER BY priority ASC, created_at ASC').all();
-      return json({ keys: results, now: now(), max_jobs_per_day: Number(await getSetting(env, 'max_jobs_per_day', '200')) });
+      return json({ keys: results, key_reveal_version: 3, now: now(), max_jobs_per_day: Number(await getSetting(env, 'max_jobs_per_day', '200')) });
     }
     if (path === '/api/admin/keys' && m === 'POST') {
       const b = await readJson(req, 7000);
@@ -1961,13 +1961,15 @@ async function handle(req, env) {
       return json({ id });
     }
     // Deliberate exception to masked listings: one key, recent password proof, same-origin POST.
-    const reveal = /^\/api\/admin\/keys\/([a-f0-9]{32})\/reveal$/.exec(path);
-    if (reveal && m === 'POST') {
-      const id = reveal[1];
+    const reveal = /^\/api\/admin\/keys\/([A-Za-z0-9_-]{1,256})\/reveal$/.exec(path);
+    if ((path === '/api/admin/keys/reveal' || reveal) && m === 'POST') {
+      // V3 takes the exact stored ID in JSON, independent of legacy ID formats.
+      const b = await readJson(req, 4000);
+      const id = reveal ? reveal[1] : b.id;
+      if (typeof id !== 'string' || !id.length || id.length > 256 || /[\x00-\x1f\x7f]/.test(id)) return json({ error: 'شناسه اتصال معتبر نیست.', code: 'invalid_key_id' }, 400);
       const limits = ['keyreveal:ip:' + ip(req), 'keyreveal:all'];
       if (await rlHit(env, limits[0], 900) > 8 || await rlHit(env, limits[1], 900) > 30)
         return json({ error: 'تعداد درخواست زیاد است؛ بعداً تلاش کن.' }, 429);
-      const b = await readJson(req, 2000);
       if (typeof b.password !== 'string' || !(await secretEq(b.password, env.ADMIN_PASSWORD))) {
         await secEvent(env, req, 'admin_key_reveal_denied', 'admin', `id=${id}`);
         return json({ error: 'رمز مدیریت اشتباه است.' }, 403);
@@ -1976,14 +1978,14 @@ async function handle(req, env) {
       for (const limit of limits) await rlRefund(env, limit);
       if (!(await rateLimit(env, 'keyreveal:success', 60, 900))) return json({ error: 'تعداد نمایش کلید زیاد است.' }, 429);
       const row = await env.DB.prepare('SELECT * FROM keys WHERE id=?').bind(id).first();
-      if (!row) return json({ error: 'اتصال پیدا نشد.' }, 404);
+      if (!row) return json({ error: 'اتصال پیدا نشد؛ فهرست APIها را دوباره بارگذاری کن.', code: 'key_not_found' }, 404);
       let key;
       try { key = await decrypt(env, row.key_enc, 'api-key'); }
-      catch { return json({ error: 'رمزگشایی ناموفق بود؛ ENC_KEY را بررسی کن.' }, 503); }
+      catch { return json({ error: 'رمزگشایی ناموفق بود؛ ENC_KEY قبلی را بررسی کن.', code: 'key_decrypt_failed' }, 503); }
       await secEvent(env, req, 'admin_key_revealed', 'admin', `id=${id}`);
       return json({ key }, 200, { 'cache-control': 'private, no-store', 'pragma': 'no-cache' });
     }
-    mm = /^\/api\/admin\/keys\/([a-f0-9]{32})(\/test)?$/.exec(path);
+    mm = /^\/api\/admin\/keys\/([A-Za-z0-9_-]{1,256})(\/test)?$/.exec(path);
     if (mm) {
       const id = mm[1];
       if (mm[2] && m === 'POST') {

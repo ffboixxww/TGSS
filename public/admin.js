@@ -32,7 +32,7 @@ let hideBoot = () => { $('boot').hidden = true; };
 async function api(path, method = 'GET', body) {
   let r;
   try {
-    r = await fetch('/api/admin/' + path, { method, credentials: 'same-origin', headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+    r = await fetch('/api/admin/' + path, { method, credentials: 'same-origin', cache: 'no-store', headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
   } catch {
     return { ok: false, status: 0, error: 'ارتباط با سرور برقرار نشد' };
   }
@@ -158,10 +158,11 @@ const PROVIDER_LABEL = {
   anthropic: 'Anthropic / Claude',
   gemini: 'Google Gemini',
 };
-let apiKeys = [];
+let apiKeys = [], keyRevealVersion = 0;
 async function loadKeys() {
   const r = await api('keys'); if (!r.ok) return;
   apiKeys = r.keys || [];
+  keyRevealVersion = Number(r.key_reveal_version || 0);
   if (!apiKeys.length) { $('keys').className = 'empty'; $('keys').textContent = 'هنوز اتصال API ثبت نشده است. از فرم بالا اولین اتصال را اضافه کن.'; return; }
   $('keys').className = '';
   $('keys').innerHTML = apiKeys.map((k) => {
@@ -232,12 +233,13 @@ function revealKey(k) {
     copy.onclick = () => { if (field.value) copyText(field.value); };
     submit.onclick = async () => {
       if (!pw.value) { msg.textContent = 'رمز مدیریت را وارد کن.'; return; }
+      if (keyRevealVersion !== 3) { pw.value = ''; msg.textContent = 'نسخه Worker با پنل هماهنگ نیست. کل پروژه V3 را روی همان Worker منتشر و صفحه را تازه‌سازی کن.'; return; }
       submit.disabled = true;
-      const pending = api(`keys/${k.id}/reveal`, 'POST', { password: pw.value });
+      const pending = api('keys/reveal', 'POST', { id: k.id, password: pw.value });
       pw.value = '';
       const r = await pending;
       if (closed || !el.isConnected) { clear(); return; }
-      if (!r.ok || typeof r.key !== 'string') { msg.textContent = r.error || 'نمایش کلید ناموفق بود.'; submit.disabled = false; return; }
+      if (!r.ok || typeof r.key !== 'string') { msg.textContent = r.status === 404 && r.code !== 'key_not_found' ? 'مسیر نمایش کلید روی Worker فعال نیست (404). نسخه V3 را کامل منتشر و صفحه را تازه‌سازی کن.' : (r.error || `نمایش کلید ناموفق بود (${r.status}).`); submit.disabled = false; return; }
       field.value = r.key; r.key = ''; pw.disabled = true; submit.hidden = true; copy.hidden = false;
       el.querySelector('#revealResult').hidden = false; msg.textContent = 'کلید پس از ۳۰ ثانیه مخفی می‌شود؛ محتوای کپی‌شده در کلیپ‌بورد باقی می‌ماند.';
       timer = setTimeout(close, 30000);
