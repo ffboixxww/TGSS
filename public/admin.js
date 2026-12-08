@@ -151,31 +151,103 @@ function editModal(u0) {
   });
 }
 
-// ---------- API keys ----------
+// ---------- API connections ----------
+const PROVIDER_LABEL = {
+  openai: 'OpenAI',
+  'openai-compatible': 'OpenAI Compatible',
+  anthropic: 'Anthropic / Claude',
+  gemini: 'Google Gemini',
+};
+let apiKeys = [];
 async function loadKeys() {
   const r = await api('keys'); if (!r.ok) return;
-  if (!r.keys.length) { $('keys').className = 'empty'; $('keys').textContent = 'هنوز کلیدی اضافه نشده.'; return; }
+  apiKeys = r.keys || [];
+  if (!apiKeys.length) { $('keys').className = 'empty'; $('keys').textContent = 'هنوز اتصال API ثبت نشده است. از فرم بالا اولین اتصال را اضافه کن.'; return; }
   $('keys').className = '';
-  $('keys').innerHTML = r.keys.map((k) => {
-    const cool = k.cooldown_until > r.now ? `استراحت ${Math.ceil((k.cooldown_until - r.now) / 60)}د` : '';
-    return `<div class="ucard"><div class="h"><b>${esc(k.label)}</b><span class="badge ${k.enabled ? 'b-active' : 'b-disabled'}">${k.enabled ? 'فعال' : 'خاموش'}</span>${cool ? `<span class="badge b-waiting_keys">${cool}</span>` : ''}<span class="mut" dir="ltr">${esc(k.provider)} · ${esc(k.model)} · …${esc(k.key_tail)}</span></div>
-      <div class="mut" style="margin-top:6px">اولویت ${k.priority} · موفق ${k.ok} · خطا ${k.fail}</div>${k.last_error ? `<div class="err">${esc(k.last_error)}</div>` : ''}
-      <div class="acts"><button class="sec sm" data-a="test" data-id="${k.id}">تست</button><button class="sec sm" data-a="toggle" data-id="${k.id}" data-en="${k.enabled}">${k.enabled ? 'خاموش' : 'روشن'}</button><button class="sec sm" data-a="key" data-id="${k.id}">کلید جدید</button><button class="bad sm" data-a="del" data-id="${k.id}">حذف</button></div></div>`;
+  $('keys').innerHTML = apiKeys.map((k) => {
+    const cool = k.cooldown_until > r.now ? `Cooldown: ${Math.ceil((k.cooldown_until - r.now) / 60)} دقیقه` : '';
+    const url = [k.base_url, k.endpoint_path].filter(Boolean).join('');
+    const timeout = Math.round(Number(k.timeout_ms || 120000) / 1000);
+    return `<div class="ucard" data-id="${esc(k.id)}">
+      <div class="h"><b>${esc(k.label)}</b><span class="badge ${k.enabled ? 'b-active' : 'b-disabled'}">${k.enabled ? 'فعال' : 'خاموش'}</span>${cool ? `<span class="badge b-waiting_keys">${esc(cool)}</span>` : ''}<span class="mut" dir="ltr">${esc(PROVIDER_LABEL[k.provider] || k.provider)} · ${esc(k.model)} · …${esc(k.key_tail)}</span></div>
+      <div class="mut" style="margin-top:7px;direction:ltr;text-align:left;overflow-wrap:anywhere">${esc(url || 'آدرس پیش‌فرض سرویس')}</div>
+      <div class="mut" style="margin-top:6px">اولویت ${fa(k.priority)} · Timeout ${fa(timeout)} ثانیه · تلاش مجدد ${fa(k.retry_count ?? 1)} · ${k.json_mode ? 'JSON Mode روشن' : 'JSON Mode خاموش'}</div>
+      <div class="mut" style="margin-top:4px">موفق: ${fa(k.ok)} · ناموفق: ${fa(k.fail)}${k.last_used ? ` · آخرین استفاده: ${fmtDate(k.last_used)}` : ''}</div>${k.last_error ? `<div class="err">${esc(k.last_error)}</div>` : ''}
+      <div class="acts"><button class="sec sm" data-a="test" data-id="${esc(k.id)}">تست اتصال</button><button class="sec sm" data-a="edit" data-id="${esc(k.id)}">ویرایش تنظیمات</button><button class="sec sm" data-a="toggle" data-id="${esc(k.id)}" data-en="${k.enabled ? '1' : '0'}">${k.enabled ? 'غیرفعال‌کردن' : 'فعال‌کردن'}</button><button class="bad sm" data-a="del" data-id="${esc(k.id)}">حذف</button></div></div>`;
   }).join('');
+}
+function keyFormValues(root) {
+  return {
+    label: root.querySelector('#x_label').value.trim(),
+    provider: root.querySelector('#x_provider').value,
+    model: root.querySelector('#x_model').value.trim(),
+    base_url: root.querySelector('#x_base').value.trim(),
+    endpoint_path: root.querySelector('#x_path').value.trim(),
+    key: root.querySelector('#x_key').value,
+    priority: Number(root.querySelector('#x_prio').value),
+    timeout_ms: Number(root.querySelector('#x_timeout').value) * 1000,
+    retry_count: Number(root.querySelector('#x_retry').value),
+    json_mode: root.querySelector('#x_jsonmode').checked,
+  };
+}
+function keyEditor(k = null) {
+  const editing = !!k;
+  const form = (id, value, type = 'text', dir = '') => `<input id="${id}" type="${type}" value="${esc(value ?? '')}" ${dir ? `dir="${dir}"` : ''}>`;
+  const close = modal(`<h2>${editing ? 'ویرایش اتصال API' : 'افزودن اتصال API'}</h2>
+    <div class="row"><div><label>نام اتصال</label>${form('x_label', k?.label || '')}</div><div><label>نوع سرویس</label><select id="x_provider"><option value="openai">OpenAI</option><option value="openai-compatible">OpenAI Compatible</option><option value="anthropic">Anthropic / Claude</option><option value="gemini">Google Gemini</option></select></div></div>
+    <div class="row"><div><label>شناسه مدل</label>${form('x_model', k?.model || '', 'text', 'ltr')}</div><div><label>Base URL</label>${form('x_base', k?.base_url || '', 'url', 'ltr')}</div></div>
+    <label>مسیر درخواست API (خالی = پیش‌فرض)</label>${form('x_path', k?.endpoint_path || '', 'text', 'ltr')}
+    <label>API Key ${editing ? '(خالی = کلید فعلی حفظ شود)' : ''}</label>${form('x_key', '', 'password', 'ltr')}
+    <div class="row3"><div><label>اولویت</label>${form('x_prio', k?.priority ?? 10, 'number')}</div><div><label>Timeout (ثانیه)</label>${form('x_timeout', Math.round((k?.timeout_ms || 120000) / 1000), 'number')}</div><div><label>تلاش مجدد</label>${form('x_retry', k?.retry_count ?? 1, 'number')}</div></div>
+    <label class="option-card" for="x_jsonmode" style="margin-top:10px"><span class="option-symbol">{ }</span><span><b>JSON Mode</b><small>برای سازگاری بیشتر با APIهای سفارشی قابل خاموش‌کردن است</small></span><span class="switch"><input id="x_jsonmode" type="checkbox" ${k?.json_mode === 0 ? '' : 'checked'}><i></i></span></label>
+    <p class="sub" style="margin-top:10px">برای OpenAI Compatible، سرویس باید از قالب Chat Completions سازگار با OpenAI پشتیبانی کند. آدرس‌ها فقط HTTPS عمومی پذیرفته می‌شوند.</p>
+    <div class="acts"><button id="x_save">${editing ? 'ذخیره تغییرات' : 'افزودن اتصال'}</button><button class="sec" id="x_cancel">انصراف</button><span id="x_msg" class="mut"></span></div>`, (el, done) => {
+      if (k) el.querySelector('#x_provider').value = k.provider;
+      el.querySelector('#x_cancel').onclick = done;
+      el.querySelector('#x_save').onclick = async () => {
+        const b = keyFormValues(el);
+        if (!b.key.trim()) delete b.key;
+        if (!b.model || !b.provider || (!editing && !b.key)) { el.querySelector('#x_msg').textContent = 'نوع سرویس، مدل و کلید API را وارد کن.'; return; }
+        const btn = el.querySelector('#x_save'); btn.disabled = true; el.querySelector('#x_msg').textContent = 'در حال ذخیره…';
+        const r = editing ? await api('keys/' + k.id, 'PUT', b) : await api('keys', 'POST', b);
+        if (!r.ok) { el.querySelector('#x_msg').textContent = r.error || 'ذخیره ناموفق بود.'; btn.disabled = false; return; }
+        done(); toast(editing ? 'تنظیمات اتصال ذخیره شد ✓' : 'اتصال API اضافه شد ✓'); loadKeys();
+      };
+    });
 }
 $('keys').addEventListener('click', async (e) => {
   const b = e.target.closest('button'); if (!b) return;
-  const id = b.dataset.id, a = b.dataset.a;
-  if (a === 'test') { b.textContent = '...'; b.disabled = true; const r = await api(`keys/${id}/test`, 'POST'); alert(r.ok ? 'کلید کار می‌کند ✓' : 'خطا: ' + (r.error || 'ارتباط برقرار نشد')); }
-  if (a === 'toggle') { const r = await api('keys/' + id, 'PUT', { enabled: b.dataset.en !== '1' }); if (!r.ok) toast(r.error || 'تغییر وضعیت کلید انجام نشد'); }
-  if (a === 'key') { const k = prompt('کلید API جدید:'); if (k) { const r = await api('keys/' + id, 'PUT', { key: k }); toast(r.ok ? 'کلید به‌روزرسانی شد ✓' : (r.error || 'خطا')); } }
-  if (a === 'del' && confirm('حذف شود؟')) { const r = await api('keys/' + id, 'DELETE'); if (!r.ok) toast(r.error || 'حذف کلید انجام نشد'); }
-  loadKeys();
+  const id = b.dataset.id, a = b.dataset.a, k = apiKeys.find((x) => x.id === id); if (!k) return;
+  if (a === 'edit') { keyEditor(k); return; }
+  if (a === 'test') {
+    b.disabled = true; b.textContent = 'در حال تست…';
+    const r = await api(`keys/${id}/test`, 'POST');
+    toast(r.ok ? 'اتصال موفق بود ✓' : 'تست ناموفق: ' + (r.error || 'خطای نامشخص'));
+    loadKeys(); return;
+  }
+  if (a === 'toggle') {
+    const r = await api('keys/' + id, 'PUT', { enabled: k.enabled !== true });
+    toast(r.ok ? (k.enabled ? 'اتصال غیرفعال شد' : 'اتصال فعال شد ✓') : (r.error || 'تغییر وضعیت انجام نشد'));
+    loadKeys(); return;
+  }
+  if (a === 'del' && confirm(`اتصال «${k.label}» حذف شود؟`)) {
+    const r = await api('keys/' + id, 'DELETE');
+    toast(r.ok ? 'اتصال حذف شد' : (r.error || 'حذف انجام نشد')); loadKeys();
+  }
 });
 $('addBtn').onclick = async () => {
-  const r = await api('keys', 'POST', { label: $('k_label').value, provider: $('k_provider').value, model: $('k_model').value, base_url: $('k_base').value, key: $('k_key').value, priority: Number($('k_prio').value) });
-  $('amsg').textContent = r.ok ? 'اضافه شد ✓' : (r.error || 'خطا');
-  if (r.ok) { $('k_key').value = ''; loadKeys(); }
+  const b = {
+    label: $('k_label').value.trim(), provider: $('k_provider').value,
+    model: $('k_model').value.trim(), base_url: $('k_base').value.trim(),
+    endpoint_path: $('k_path').value.trim(), key: $('k_key').value,
+    priority: Number($('k_prio').value), timeout_ms: Number($('k_timeout').value) * 1000,
+    retry_count: Number($('k_retry').value), json_mode: $('k_jsonmode').checked,
+  };
+  $('addBtn').disabled = true; $('amsg').textContent = 'در حال ذخیره…';
+  const r = await api('keys', 'POST', b);
+  $('amsg').textContent = r.ok ? 'اتصال اضافه شد ✓' : (r.error || 'خطا');
+  if (r.ok) { for (const id of ['k_label','k_model','k_base','k_path','k_key']) $(id).value = ''; $('k_prio').value = '10'; $('k_timeout').value = '120'; $('k_retry').value = '1'; $('k_jsonmode').checked = true; loadKeys(); }
+  $('addBtn').disabled = false;
 };
 
 // ---------- settings ----------

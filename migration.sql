@@ -56,3 +56,9 @@ CREATE TABLE IF NOT EXISTS tg_pack_files (
   UNIQUE(pack_id, idx)
 );
 CREATE INDEX IF NOT EXISTS idx_tg_pack_files_pending ON tg_pack_files(pack_id, status, idx);
+
+
+-- API connection management upgrade:
+-- The Worker adds these columns to existing D1 databases automatically and only when missing:
+-- keys.endpoint_path, keys.timeout_ms, keys.retry_count, keys.json_mode.
+-- Do not run manual ALTER TABLE statements after the Worker has started; they are not needed.

@@ -24,7 +24,7 @@
   </div></header>
   <div class="wrap">
     <section class="admin-intro"><h1>داشبورد مدیریت</h1><p>مدیریت کاربران، اشتراک‌ها، کلیدهای پردازش و تنظیمات پک‌زن ایموجی</p></section>
-    <div class="tabs" id="tabs"><button data-t="users" class="on">👥 کاربران</button><button data-t="keys">🔑 کلیدهای API</button><button data-t="settings">⚙️ تنظیمات</button></div>
+    <div class="tabs" id="tabs"><button data-t="users" class="on">👥 کاربران</button><button data-t="keys">🔌 اتصال‌های API</button><button data-t="settings">⚙️ تنظیمات</button></div>
 
     <!-- کاربران -->
     <section id="t_users">
@@ -44,16 +44,24 @@
       </div>
     </section>
 
-    <!-- کلیدها -->
+    <!-- API connections -->
     <section id="t_keys" hidden>
-      <div class="card"><h2>افزودن کلید API</h2><p class="sub" style="margin-bottom:6px">هر چند کلید خواستی اضافه کن؛ اگر یکی خطا بدهد خودکار می‌رود سراغ بعدی.</p>
-        <div class="row"><div><label>برچسب</label><input id="k_label" type="text" placeholder="Claude اصلی"></div>
-        <div><label>سرویس</label><select id="k_provider"><option value="anthropic">Anthropic (Claude)</option><option value="openai">OpenAI / سازگار (OpenRouter, Groq, DeepSeek…)</option><option value="gemini">Google Gemini</option></select></div></div>
-        <div class="row"><div><label>مدل</label><input id="k_model" type="text" dir="ltr" placeholder="claude-sonnet-4-5 | gpt-4o | gemini-2.0-flash"></div>
-        <div><label>آدرس پایه (فقط برای سرویس‌های سازگار)</label><input id="k_base" type="text" dir="ltr" placeholder="https://openrouter.ai/api/v1"></div></div>
-        <div class="row"><div><label>کلید API</label><input id="k_key" type="password" dir="ltr"></div><div><label>اولویت (کمتر = اول)</label><input id="k_prio" type="number" value="10"></div></div>
-        <div class="acts"><button id="addBtn">افزودن</button><span id="amsg" class="mut"></span></div></div>
-      <div class="card"><h2>کلیدها</h2><div id="keys" class="empty"></div></div>
+      <div class="card">
+        <h2>افزودن اتصال API</h2>
+        <p class="sub" style="margin-bottom:10px">هر تعداد اتصال می‌توانی اضافه کنی. آدرس، مدل، کلید، مسیر درخواست و اولویت هر اتصال مستقل است. در صورت خطا، سیستم به اتصال بعدی می‌رود.</p>
+        <div class="row"><div><label for="k_label">نام دلخواه اتصال</label><input id="k_label" type="text" placeholder="مثلاً OpenRouter اصلی"></div>
+          <div><label for="k_provider">نوع سرویس / پروتکل</label><select id="k_provider"><option value="openai">OpenAI</option><option value="openai-compatible">OpenAI Compatible (OpenRouter، Groq، DeepSeek و ...)</option><option value="anthropic">Anthropic (Claude)</option><option value="gemini">Google Gemini</option></select></div></div>
+        <div class="row"><div><label for="k_model">شناسه مدل</label><input id="k_model" type="text" dir="ltr" placeholder="claude-sonnet-4-5 | gpt-4o | مدل دلخواه"></div>
+          <div><label for="k_base">Base URL / آدرس پایه</label><input id="k_base" type="url" dir="ltr" placeholder="https://api.example.com/v1"></div></div>
+        <div class="row"><div><label for="k_path">مسیر درخواست API (اختیاری)</label><input id="k_path" type="text" dir="ltr" placeholder="/chat/completions یا /v1/messages"><small class="mut">خالی بماند، مسیر پیش‌فرض سرویس استفاده می‌شود. در Gemini می‌توانی از {model} استفاده کنی.</small></div>
+          <div><label for="k_key">API Key</label><input id="k_key" type="password" dir="ltr" autocomplete="new-password" placeholder="کلید محرمانه سرویس"></div></div>
+        <div class="row3"><div><label for="k_prio">اولویت (عدد کمتر = زودتر)</label><input id="k_prio" type="number" min="1" max="1000" value="10"></div>
+          <div><label for="k_timeout">Timeout (ثانیه)</label><input id="k_timeout" type="number" min="10" max="180" value="120"></div>
+          <div><label for="k_retry">تلاش مجدد همین API</label><input id="k_retry" type="number" min="0" max="3" value="1"></div></div>
+        <label class="option-card" for="k_jsonmode" style="max-width:620px;margin-top:10px"><span class="option-symbol">{ }</span><span><b>JSON Mode</b><small>برای سرویس‌هایی که response_format را پشتیبانی نمی‌کنند خاموشش کن</small></span><span class="switch"><input id="k_jsonmode" type="checkbox" checked><i></i></span></label>
+        <div class="acts"><button id="addBtn">افزودن اتصال</button><span id="amsg" class="mut" role="status" aria-live="polite"></span></div>
+      </div>
+      <div class="card"><h2>اتصال‌های ثبت‌شده</h2><p class="sub" style="margin-bottom:10px">کلیدها رمزگذاری‌شده در D1 نگهداری می‌شوند. مقدار کامل کلید هرگز در پنل یا پاسخ API برگردانده نمی‌شود.</p><div id="keys" class="empty">در حال بارگذاری…</div></div>
     </section>
 
     <!-- تنظیمات -->

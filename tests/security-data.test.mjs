@@ -25,7 +25,7 @@ globalThis.fetch = async (url, init = {}) => {
   const u = new URL(String(url));
   if (u.hostname === 'api.telegram.org') return f0(url, init);
   if (u.hostname === 'acme.cloudflareaccess.com' || u.hostname.endsWith('.cloudflareaccess.com') || u.hostname.endsWith('.evil.example') || u.hostname === 'evil.example') return cfAccessFetch(u, init);
-  provider.calls.push({ url: String(url), headers: Object.fromEntries(new Headers(init.headers || {})), redirect: init.redirect });
+  provider.calls.push({ url: String(url), headers: Object.fromEntries(new Headers(init.headers || {})), redirect: init.redirect, body: init.body });
   if (provider.handler) return provider.handler(u, init);
   return new Response(JSON.stringify({ choices: [{ message: { content: '{"ok":true}' } }] }), { status: 200 });
 };
@@ -448,4 +448,67 @@ test('nothing the Worker logged contains a secret', () => {
   const all = logged.join('\n');
   for (const secret of [env.ENC_KEY, env.ADMIN_PASSWORD, tg.botToken, KEY, 'sk-echo-ZZZZ', 'sk-job-QQQQ', 'password1234', 'Sup3rSecretGuess']) assert.ok(!all.includes(secret), 'log contains ' + secret.slice(0, 6));
   assert.ok(!/s1\.[A-Za-z0-9_-]{43}/.test(all), 'no session token in logs');
+});
+
+test('admin can create, edit, test and reorder OpenAI-compatible API connections without exposing secrets', async () => {
+  const secret = 'sk-custom-gateway-0123456789XYZ';
+  const created = await addKey({
+    provider: 'openai-compatible', label: 'Custom Gateway', model: 'vendor/model-vision',
+    base_url: 'https://gateway.example-provider.com/v2', endpoint_path: '/chat/completions',
+    key: secret, priority: 2, timeout_ms: 45000, retry_count: 2, json_mode: false,
+  });
+  assert.equal(created.status, 200);
+  const row = keyRow(created.j.id);
+  assert.equal(row.provider, 'openai-compatible');
+  assert.equal(row.endpoint_path, '/chat/completions');
+  assert.equal(row.timeout_ms, 45000);
+  assert.equal(row.retry_count, 2);
+  assert.equal(row.json_mode, 0);
+  assert.equal(row.priority, 2);
+  assert.ok(!row.key_enc.includes(secret));
+
+  const listed = await call('/api/admin/keys', { cookie: s.admCookie, headers: { 'cf-connecting-ip': nextIp() } });
+  const visible = listed.j.keys.find((x) => x.id === created.j.id);
+  assert.equal(visible.model, 'vendor/model-vision');
+  assert.equal(visible.endpoint_path, '/chat/completions');
+  assert.equal(visible.timeout_ms, 45000);
+  assert.equal(visible.retry_count, 2);
+  assert.equal(visible.json_mode, 0);
+  assert.ok(!JSON.stringify(visible).includes(secret));
+  assert.ok(!('key_enc' in visible));
+
+  const edited = await call('/api/admin/keys/' + created.j.id, {
+    method: 'PUT', cookie: s.admCookie, headers: { 'cf-connecting-ip': nextIp() },
+    body: { label: 'Gateway priority 1', model: 'vendor/new-model', base_url: 'https://gateway.example-provider.com/v3', endpoint_path: '/v1/chat/completions', priority: 1, timeout_ms: 60000, retry_count: 3, json_mode: true },
+  });
+  assert.equal(edited.status, 200);
+  const changed = keyRow(created.j.id);
+  assert.equal(changed.model, 'vendor/new-model');
+  assert.equal(changed.base_url, 'https://gateway.example-provider.com/v3');
+  assert.equal(changed.endpoint_path, '/v1/chat/completions');
+  assert.equal(changed.priority, 1);
+  assert.equal(changed.timeout_ms, 60000);
+  assert.equal(changed.retry_count, 3);
+  assert.equal(changed.json_mode, 1);
+
+  provider.calls.length = 0;
+  provider.handler = async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"ok":true}' } }] }), { status: 200 });
+  const tested = await call('/api/admin/keys/' + created.j.id + '/test', { method: 'POST', cookie: s.admCookie, headers: { 'cf-connecting-ip': nextIp() } });
+  assert.equal(tested.status, 200);
+  assert.equal(tested.j.ok, true);
+  assert.equal(provider.calls[0].url, 'https://gateway.example-provider.com/v3/v1/chat/completions');
+  assert.equal(provider.calls[0].headers.authorization, 'Bearer ' + secret);
+  assert.equal(JSON.parse(provider.calls[0].body || '{}').response_format.type, 'json_object');
+  provider.handler = null;
+
+  const removed = await call('/api/admin/keys/' + created.j.id, { method: 'DELETE', cookie: s.admCookie, headers: { 'cf-connecting-ip': nextIp() } });
+  assert.equal(removed.status, 200);
+  assert.equal(keyRow(created.j.id), undefined);
+});
+
+test('custom API endpoint paths cannot override the host or inject query strings', async () => {
+  for (const endpoint_path of ['https://evil.example/v1', '//evil.example/v1', '/v1/chat/completions?x=1', '/../../admin', '/v1\\\\chat']) {
+    const result = await addKey({ provider: 'openai-compatible', base_url: 'https://gateway.example-provider.com/v1', endpoint_path });
+    assert.equal(result.status, 400, endpoint_path);
+  }
 });

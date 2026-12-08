@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { okBase, isTelegramBotTokenFormat } from '../src/worker.js';
+import { okBase, okEndpointPath, isTelegramBotTokenFormat } from '../src/worker.js';
 
 test('allows HTTPS public provider endpoints', () => {
   assert.equal(okBase('https://api.openai.com/v1'), true);
@@ -32,4 +32,10 @@ test('accepts valid Telegram bot token shapes and rejects malformed or double-es
   assert.equal(isTelegramBotTokenFormat('abcde:ABCDEFGHIJKLMNOPQRSTUVWXYZ_123456'), false);
   assert.equal(isTelegramBotTokenFormat('\\d12345:ABCDEFGHIJKLMNOPQRSTUVWXYZ_123456'), false);
   assert.equal(isTelegramBotTokenFormat(''), false);
+});
+
+
+test('accepts safe custom API paths and rejects host overrides, query strings and traversal', () => {
+  for (const path of ['', '/chat/completions', '/v1/messages', '/v1beta/models/{model}:generateContent']) assert.equal(okEndpointPath(path), true, path);
+  for (const path of ['https://evil.example/x', '//evil.example/x', '/x?key=secret', '/x#fragment', '/../admin', '/v1\\chat', '/with space']) assert.equal(okEndpointPath(path), false, path);
 });

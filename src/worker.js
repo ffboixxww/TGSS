@@ -201,7 +201,8 @@ async function callAnthropic(k, { system, text, images }) {
   for (const u of images) { const p = dataUrlParts(u); if (p) content.push({ type: 'image', source: { type: 'base64', media_type: p.mime, data: p.data } }); }
   content.push({ type: 'text', text });
   const base = (k.base_url || 'https://api.anthropic.com').replace(/\/+$/, '');
-  const r = await fetch(base + '/v1/messages', {
+  const endpoint = k.endpoint_path || '/v1/messages';
+  const r = await fetch(base + endpoint, {
     method: 'POST', signal: k.signal, redirect: 'manual',
     headers: { 'x-api-key': k.key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
     body: JSON.stringify({ model: k.model, max_tokens: 4096, system, messages: [{ role: 'user', content }] }),
@@ -215,10 +216,14 @@ async function callOpenAI(k, { system, text, images }) {
   const content = [{ type: 'text', text }];
   for (const u of images) content.push({ type: 'image_url', image_url: { url: u } });
   const base = (k.base_url || 'https://api.openai.com/v1').replace(/\/+$/, '');
-  const r = await fetch(base + '/chat/completions', {
+  const endpoint = k.endpoint_path || '/chat/completions';
+  const body = { model: k.model, messages: [{ role: 'system', content: system }, { role: 'user', content }] };
+  // Some OpenAI-compatible gateways do not implement response_format. The admin can disable JSON mode for those APIs.
+  if (k.json_mode !== false) body.response_format = { type: 'json_object' };
+  const r = await fetch(base + endpoint, {
     method: 'POST', signal: k.signal, redirect: 'manual',
     headers: { authorization: 'Bearer ' + k.key, 'content-type': 'application/json' },
-    body: JSON.stringify({ model: k.model, messages: [{ role: 'system', content: system }, { role: 'user', content }], response_format: { type: 'json_object' } }),
+    body: JSON.stringify(body),
   });
   if (r.status >= 300 && r.status < 400) throw httpErr(r.status, 'Provider redirected the request; set the final API base URL (redirects are not followed).');
   const j = await r.json().catch(() => ({}));
@@ -229,7 +234,8 @@ async function callGemini(k, { system, text, images }) {
   const parts = [{ text }];
   for (const u of images) { const p = dataUrlParts(u); if (p) parts.push({ inline_data: { mime_type: p.mime, data: p.data } }); }
   const base = (k.base_url || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
-  const r = await fetch(`${base}/v1beta/models/${encodeURIComponent(k.model)}:generateContent`, {
+  const endpoint = (k.endpoint_path || '/v1beta/models/{model}:generateContent').replaceAll('{model}', encodeURIComponent(k.model));
+  const r = await fetch(base + endpoint, {
     method: 'POST', signal: k.signal, redirect: 'manual',
     headers: { 'x-goog-api-key': k.key, 'content-type': 'application/json' },
     body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: 'user', parts }], generationConfig: { responseMimeType: 'application/json' } }),
@@ -239,13 +245,24 @@ async function callGemini(k, { system, text, images }) {
   if (!r.ok) throw httpErr(r.status, j?.error?.message || JSON.stringify(j).slice(0, 300));
   return (j.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
 }
-const ADAPTERS = { anthropic: callAnthropic, openai: callOpenAI, gemini: callGemini };
+const ADAPTERS = { anthropic: callAnthropic, openai: callOpenAI, 'openai-compatible': callOpenAI, gemini: callGemini };
 function httpErr(status, msg) { const e = new Error(`HTTP ${status}: ${msg}`); e.status = status; return e; }
 
-// Try keys by priority (then least recently used). Cooldown on failure. Returns {text, keyId} or throws NO_KEYS.
+// Endpoint paths may customize a provider route, but must never change the destination host.
+function okEndpointPath(value) {
+  if (value === undefined || value === null || value === '') return true;
+  const s = String(value);
+  return s.length <= 180 && s.startsWith('/') && !s.startsWith('//') &&
+    !/[?#\s\u0000-\u001f\u007f]/.test(s) && !s.includes('..') &&
+    /^[A-Za-z0-9_{}:./-]+$/.test(s) && (s.match(/\{model\}/g) || []).length <= 1 &&
+    s.replaceAll('{model}', '').indexOf('{') === -1 && s.replaceAll('{model}', '').indexOf('}') === -1;
+}
+
+// Try configured connections in priority order. Each connection can retry transient failures before
+// entering cooldown and falling through to the next configured API.
 async function callModel(env, payload, timeoutMs = 120000) {
   const t = now();
-  const { results } = await env.DB.prepare('SELECT * FROM keys WHERE enabled=1 AND cooldown_until<=? ORDER BY priority ASC, last_used ASC').bind(t).all();
+  const { results } = await env.DB.prepare('SELECT * FROM keys WHERE enabled=1 AND cooldown_until<=? ORDER BY priority ASC, last_used ASC, created_at ASC').bind(t).all();
   if (!results.length) { const e = new Error('no usable API key (none added, or all in cooldown)'); e.code = 'NO_KEYS'; throw e; }
   let lastErr = '';
   for (const row of results) {
@@ -253,22 +270,35 @@ async function callModel(env, payload, timeoutMs = 120000) {
     if (!adapter) continue;
     let key = '';
     try {
-      // Re-validate at use time: a row saved by an older release (or edited directly in D1) is never trusted.
-      if (!okBase(row.base_url)) throw new Error('invalid provider base URL');
+      if (!okBase(row.base_url) || !okEndpointPath(row.endpoint_path)) throw new Error('invalid provider endpoint configuration');
       key = await decrypt(env, row.key_enc, 'api-key');
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-      let text;
-      try {
-        text = await adapter({ key, model: row.model, base_url: row.base_url, signal: ctrl.signal }, payload);
-      } finally { clearTimeout(timer); }
-      await env.DB.prepare('UPDATE keys SET ok=ok+1, fails_in_row=0, last_used=?, last_error=\'\' WHERE id=?').bind(now(), row.id).run();
-      return { text, keyId: row.id, label: row.label };
+      const retryValue = Number(row.retry_count ?? 1);
+      const attempts = (Number.isFinite(retryValue) ? Math.max(1, Math.min(4, Math.trunc(retryValue) + 1)) : 2);
+      const timeoutValue = Number(row.timeout_ms || timeoutMs);
+      const perTimeout = Number.isFinite(timeoutValue) ? Math.max(10000, Math.min(180000, timeoutValue)) : timeoutMs;
+      let rowError = null;
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), perTimeout);
+        try {
+          const text = await adapter({
+            key, model: row.model, base_url: row.base_url, endpoint_path: row.endpoint_path,
+            json_mode: row.json_mode !== 0, signal: ctrl.signal,
+          }, payload);
+          await env.DB.prepare("UPDATE keys SET ok=ok+1, fails_in_row=0, cooldown_until=0, last_used=?, last_error='' WHERE id=?").bind(now(), row.id).run();
+          return { text, keyId: row.id, label: row.label };
+        } catch (e) {
+          rowError = e;
+          const fatal = e.status === 401 || e.status === 403;
+          if (fatal || attempt + 1 >= attempts) break;
+        } finally { clearTimeout(timer); }
+      }
+      throw rowError || new Error('provider request failed');
     } catch (e) {
-      const safeMsg = redact(env, e.message, [key]);
+      const safeMsg = redact(env, e?.name === 'AbortError' ? 'زمان پاسخ‌گویی API تمام شد' : e.message, [key]);
       lastErr = `${row.label}: ${safeMsg}`;
-      const fatal = e.status === 401 || e.status === 403;     // bad key -> long cooldown
-      const n = row.fails_in_row + 1;
+      const fatal = e.status === 401 || e.status === 403;
+      const n = Number(row.fails_in_row || 0) + 1;
       const cool = fatal ? 3600 : Math.min(1800, 30 * 2 ** Math.min(n, 6));
       await env.DB.prepare('UPDATE keys SET fail=fail+1, fails_in_row=?, cooldown_until=?, last_used=?, last_error=? WHERE id=?')
         .bind(n, now() + cool, now(), safeMsg.slice(0, 300), row.id).run();
@@ -424,6 +454,12 @@ async function addColumnIfMissing(env, table, column, definition) {
 function ensureSchema(env) {
   return (schemaP ||= (async () => {
     await env.DB.batch(SCHEMA.map((s) => env.DB.prepare(s)));
+
+    // API connection controls: additive migration; existing encrypted keys and IDs stay intact.
+    await addColumnIfMissing(env, 'keys', 'endpoint_path', "endpoint_path TEXT DEFAULT ''");
+    await addColumnIfMissing(env, 'keys', 'timeout_ms', 'timeout_ms INTEGER NOT NULL DEFAULT 120000');
+    await addColumnIfMissing(env, 'keys', 'retry_count', 'retry_count INTEGER NOT NULL DEFAULT 1');
+    await addColumnIfMissing(env, 'keys', 'json_mode', 'json_mode INTEGER NOT NULL DEFAULT 1');
 
     // Jobs migration from earlier releases.
     await addColumnIfMissing(env, 'tg_pack_jobs', 'pace', 'pace INTEGER NOT NULL DEFAULT 4');
@@ -676,7 +712,7 @@ function isTelegramBotTokenFormat(token) {
   return /^[0-9]{5,}:[A-Za-z0-9_-]{20,}$/.test(String(token ?? '').trim());
 }
 // Identifies the code that is really deployed (shown in the admin panel and GET /api/admin/settings).
-const BUILD_ID = 'tgpack-2026-12-07.14-download-scale-retry';
+const BUILD_ID = 'tgss-2026-12-08-api-admin-v1';
 const BOT_USERNAME_RE = /^[A-Za-z0-9_]{5,32}$/;
 // Single source of truth for "is the pack bot configured?". Offline only (no Telegram call):
 // encrypted token row exists, ENC_KEY decrypts it, the token format is valid, username is valid.
@@ -1898,21 +1934,29 @@ async function handle(req, env) {
       }
     }
 
-    // -- API keys --
+    // -- API connections --
     if (path === '/api/admin/keys' && m === 'GET') {
-      const { results } = await env.DB.prepare('SELECT id,label,provider,model,base_url,key_tail,priority,enabled,cooldown_until,ok,fail,last_error,last_used FROM keys ORDER BY priority ASC, created_at ASC').all();
+      const { results } = await env.DB.prepare('SELECT id,label,provider,model,base_url,endpoint_path,key_tail,priority,enabled,cooldown_until,timeout_ms,retry_count,json_mode,ok,fail,last_error,last_used FROM keys ORDER BY priority ASC, created_at ASC').all();
       return json({ keys: results, now: now(), max_jobs_per_day: Number(await getSetting(env, 'max_jobs_per_day', '200')) });
     }
     if (path === '/api/admin/keys' && m === 'POST') {
-      const b = await readJson(req, 5000);
-      if (!ADAPTERS[b.provider]) return json({ error: 'provider must be anthropic|openai|gemini' }, 400);
-      if (typeof b.key !== 'string' || !b.key.trim() || typeof b.model !== 'string' || !b.model.trim()) return json({ error: 'key and model are required' }, 400);
-      if (b.key.length > 500) return json({ error: 'key too long' }, 400);
-      if (b.priority !== undefined && (!Number.isInteger(Number(b.priority)) || Number(b.priority) < 1 || Number(b.priority) > 1000)) return json({ error: 'اولویت باید عددی بین ۱ تا ۱۰۰۰ باشد' }, 400);
-      if (!okBase(b.base_url)) return json({ error: 'آدرس پایه باید با https:// شروع شود' }, 400);
+      const b = await readJson(req, 7000);
+      if (!ADAPTERS[b.provider]) return json({ error: 'نوع سرویس پشتیبانی نمی‌شود؛ Anthropic، OpenAI، OpenAI Compatible یا Gemini را انتخاب کن.' }, 400);
+      if (typeof b.key !== 'string' || !b.key.trim() || typeof b.model !== 'string' || !b.model.trim()) return json({ error: 'کلید API و شناسه مدل الزامی است.' }, 400);
+      if (b.key.length > 500) return json({ error: 'کلید API بیش از حد طولانی است.' }, 400);
+      if (b.priority !== undefined && (!Number.isInteger(Number(b.priority)) || Number(b.priority) < 1 || Number(b.priority) > 1000)) return json({ error: 'اولویت باید عددی بین ۱ تا ۱۰۰۰ باشد.' }, 400);
+      if (!okBase(b.base_url)) return json({ error: 'آدرس پایه باید HTTPS عمومی و معتبر باشد.' }, 400);
+      if (!okEndpointPath(b.endpoint_path)) return json({ error: 'مسیر API معتبر نیست؛ فقط مسیر نسبی مانند /v1/chat/completions وارد کن.' }, 400);
+      if (b.provider === 'openai-compatible' && !String(b.base_url || '').trim()) return json({ error: 'برای OpenAI Compatible واردکردن Base URL الزامی است.' }, 400);
+      const timeout = b.timeout_ms === undefined ? 120000 : Number(b.timeout_ms);
+      const retries = b.retry_count === undefined ? 1 : Number(b.retry_count);
+      if (!Number.isInteger(timeout) || timeout < 10000 || timeout > 180000) return json({ error: 'Timeout باید بین ۱۰ تا ۱۸۰ ثانیه باشد.' }, 400);
+      if (!Number.isInteger(retries) || retries < 0 || retries > 3) return json({ error: 'تعداد تلاش مجدد باید بین صفر تا ۳ باشد.' }, 400);
+      if (b.json_mode !== undefined && typeof b.json_mode !== 'boolean') return json({ error: 'وضعیت JSON Mode معتبر نیست.' }, 400);
       const id = uid();
-      await env.DB.prepare('INSERT INTO keys (id,label,provider,model,base_url,key_enc,key_tail,priority,enabled,created_at) VALUES (?,?,?,?,?,?,?,?,1,?)')
-        .bind(id, str(b.label || b.provider, 60), b.provider, str(b.model, 100), str(b.base_url, 200), await encrypt(env, String(b.key), 'api-key'), String(b.key).slice(-4), (b.priority === undefined ? 10 : Number(b.priority)), now()).run();
+      const secret = String(b.key).trim();
+      await env.DB.prepare('INSERT INTO keys (id,label,provider,model,base_url,endpoint_path,key_enc,key_tail,priority,enabled,timeout_ms,retry_count,json_mode,created_at) VALUES (?,?,?,?,?,?,?,?,?,1,?,?,?,?)')
+        .bind(id, str(b.label || b.provider, 60), b.provider, str(b.model, 120), str(b.base_url, 200), str(b.endpoint_path || '', 180), await encrypt(env, secret, 'api-key'), secret.slice(-4), (b.priority === undefined ? 10 : Number(b.priority)), timeout, retries, b.json_mode === false ? 0 : 1, now()).run();
       await secEvent(env, req, 'admin_key_added', 'admin', `provider=${b.provider} label=${str(b.label || b.provider, 60)}`);
       return json({ id });
     }
@@ -1921,36 +1965,69 @@ async function handle(req, env) {
       const id = mm[1];
       if (mm[2] && m === 'POST') {
         const row = await env.DB.prepare('SELECT * FROM keys WHERE id=?').bind(id).first();
-        if (!row) return json({ error: 'not found' }, 404);
-        if (!(await rateLimit(env, 'keytest:' + id, 8, 900))) return json({ error: 'تعداد تست کلید زیاد است؛ بعداً دوباره امتحان کن' }, 429);
-        const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 30000);
+        if (!row) return json({ error: 'اتصال پیدا نشد.' }, 404);
+        if (!(await rateLimit(env, 'keytest:' + id, 8, 900))) return json({ error: 'تعداد تست اتصال زیاد است؛ بعداً دوباره امتحان کن.' }, 429);
+        const testTimeout = Number(row.timeout_ms || 30000);
+        const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), Number.isFinite(testTimeout) ? Math.max(10000, Math.min(30000, testTimeout)) : 30000);
+        let key = '';
         try {
-          if (!okBase(row.base_url)) throw new Error('invalid provider base URL');
-          const key = await decrypt(env, row.key_enc, 'api-key');
-          const out = await ADAPTERS[row.provider]({ key, model: row.model, base_url: row.base_url, signal: ctrl.signal }, { system: 'Reply with the JSON {"ok":true} only.', text: 'ping', images: [] });
-          await env.DB.prepare("UPDATE keys SET cooldown_until=0, fails_in_row=0, last_error='' WHERE id=?").bind(id).run();
+          if (!ADAPTERS[row.provider] || !okBase(row.base_url) || !okEndpointPath(row.endpoint_path)) throw new Error('تنظیمات سرویس معتبر نیست.');
+          key = await decrypt(env, row.key_enc, 'api-key');
+          const out = await ADAPTERS[row.provider]({ key, model: row.model, base_url: row.base_url, endpoint_path: row.endpoint_path, json_mode: row.json_mode !== 0, signal: ctrl.signal }, { system: 'Reply with the JSON {"ok":true} only.', text: 'ping', images: [] });
+          await env.DB.prepare("UPDATE keys SET cooldown_until=0, fails_in_row=0, last_error='', last_used=? WHERE id=?").bind(now(), id).run();
           return json({ ok: true, reply: redact(env, out.slice(0, 80), [key]) });
-        } catch (e) { return json({ ok: false, error: e.name === 'AbortError' ? 'زمان تست کلید تمام شد' : redact(env, String(e.message)).slice(0, 300) }); }
-        finally { clearTimeout(timer); }
+        } catch (e) {
+          const message = e?.name === 'AbortError' ? 'زمان تست اتصال تمام شد.' : redact(env, String(e.message)).slice(0, 300);
+          await env.DB.prepare('UPDATE keys SET last_error=?, last_used=? WHERE id=?').bind(message, now(), id).run();
+          return json({ ok: false, error: message });
+        } finally { clearTimeout(timer); }
       }
       if (m === 'PUT') {
-        const b = await readJson(req, 5000);
-        if (b.base_url !== undefined && !okBase(b.base_url)) return json({ error: 'آدرس پایه باید یک نشانی HTTPS عمومی و معتبر باشد' }, 400);
-        if (b.key !== undefined && typeof b.key !== 'string') return json({ error: 'کلید API باید متن باشد' }, 400);
-        if (typeof b.key === 'string' && b.key.length > 500) return json({ error: 'key too long' }, 400);
-        if (typeof b.key === 'string' && b.key !== '' && !b.key.trim()) return json({ error: 'کلید API نمی‌تواند فقط فاصله باشد' }, 400);
-        if (b.enabled !== undefined && typeof b.enabled !== 'boolean') return json({ error: 'وضعیت کلید باید روشن یا خاموش باشد' }, 400);
-        if (b.priority !== undefined && (!Number.isInteger(Number(b.priority)) || Number(b.priority) < 1 || Number(b.priority) > 1000)) return json({ error: 'اولویت باید عددی بین ۱ تا ۱۰۰۰ باشد' }, 400);
-        if (b.model !== undefined && (typeof b.model !== 'string' || !b.model.trim() || b.model.length > 100)) return json({ error: 'نام مدل معتبر نیست' }, 400);
+        const b = await readJson(req, 7000);
+        const current = await env.DB.prepare('SELECT * FROM keys WHERE id=?').bind(id).first();
+        if (!current) return json({ error: 'اتصال پیدا نشد.' }, 404);
+        if (b.provider !== undefined && !ADAPTERS[b.provider]) return json({ error: 'نوع سرویس پشتیبانی نمی‌شود.' }, 400);
+        if (b.base_url !== undefined && !okBase(b.base_url)) return json({ error: 'آدرس پایه باید یک نشانی HTTPS عمومی و معتبر باشد.' }, 400);
+        if (b.endpoint_path !== undefined && !okEndpointPath(b.endpoint_path)) return json({ error: 'مسیر API معتبر نیست.' }, 400);
+        if (b.key !== undefined && typeof b.key !== 'string') return json({ error: 'کلید API باید متن باشد.' }, 400);
+        if (typeof b.key === 'string' && b.key.length > 500) return json({ error: 'کلید API بیش از حد طولانی است.' }, 400);
+        if (typeof b.key === 'string' && b.key !== '' && !b.key.trim()) return json({ error: 'کلید API نمی‌تواند فقط فاصله باشد.' }, 400);
+        if (b.enabled !== undefined && typeof b.enabled !== 'boolean') return json({ error: 'وضعیت اتصال باید روشن یا خاموش باشد.' }, 400);
+        if (b.json_mode !== undefined && typeof b.json_mode !== 'boolean') return json({ error: 'وضعیت JSON Mode معتبر نیست.' }, 400);
+        if (b.priority !== undefined && (!Number.isInteger(Number(b.priority)) || Number(b.priority) < 1 || Number(b.priority) > 1000)) return json({ error: 'اولویت باید عددی بین ۱ تا ۱۰۰۰ باشد.' }, 400);
+        if (b.model !== undefined && (typeof b.model !== 'string' || !b.model.trim() || b.model.length > 120)) return json({ error: 'شناسه مدل معتبر نیست.' }, 400);
+        if (b.timeout_ms !== undefined && (!Number.isInteger(Number(b.timeout_ms)) || Number(b.timeout_ms) < 10000 || Number(b.timeout_ms) > 180000)) return json({ error: 'Timeout باید بین ۱۰ تا ۱۸۰ ثانیه باشد.' }, 400);
+        if (b.retry_count !== undefined && (!Number.isInteger(Number(b.retry_count)) || Number(b.retry_count) < 0 || Number(b.retry_count) > 3)) return json({ error: 'تعداد تلاش مجدد باید بین صفر تا ۳ باشد.' }, 400);
+        const finalProvider = b.provider ?? current.provider;
+        const finalBase = b.base_url ?? current.base_url;
+        if (finalProvider === 'openai-compatible' && !String(finalBase || '').trim()) return json({ error: 'برای OpenAI Compatible واردکردن Base URL الزامی است.' }, 400);
         const sets = [], vals = [];
-        for (const [f, v] of [['label', b.label], ['model', b.model], ['base_url', b.base_url], ['priority', b.priority === undefined ? undefined : Number(b.priority)], ['enabled', b.enabled === undefined ? undefined : (b.enabled ? 1 : 0)]]) {
-          if (v !== undefined) { sets.push(f + '=?'); vals.push(typeof v === 'number' ? v : str(v, 200)); }
+        const fields = [
+          ['label', b.label, 60], ['provider', b.provider, 40], ['model', b.model, 120],
+          ['base_url', b.base_url, 200], ['endpoint_path', b.endpoint_path, 180],
+          ['priority', b.priority === undefined ? undefined : Number(b.priority)],
+          ['enabled', b.enabled === undefined ? undefined : (b.enabled ? 1 : 0)],
+          ['timeout_ms', b.timeout_ms === undefined ? undefined : Number(b.timeout_ms)],
+          ['retry_count', b.retry_count === undefined ? undefined : Number(b.retry_count)],
+          ['json_mode', b.json_mode === undefined ? undefined : (b.json_mode ? 1 : 0)],
+        ];
+        for (const [f, v, max] of fields) {
+          if (v !== undefined) { sets.push(f + '=?'); vals.push(typeof v === 'number' ? v : str(v, max || 200)); }
         }
-        if (typeof b.key === 'string' && b.key.trim()) { const key = b.key.trim(); sets.push('key_enc=?', 'key_tail=?', 'cooldown_until=0', 'fails_in_row=0'); vals.push(await encrypt(env, key, 'api-key'), key.slice(-4)); }
-        if (sets.length) { const updated = await env.DB.prepare(`UPDATE keys SET ${sets.join(',')} WHERE id=?`).bind(...vals, id).run(); if (!updated.meta?.changes) return json({ error: 'not found' }, 404); }
+        if (typeof b.key === 'string' && b.key.trim()) { const secret = b.key.trim(); sets.push('key_enc=?', 'key_tail=?', 'cooldown_until=0', 'fails_in_row=0'); vals.push(await encrypt(env, secret, 'api-key'), secret.slice(-4)); }
+        if (sets.length) {
+          sets.push('last_error=?'); vals.push('');
+          vals.push(id);
+          await env.DB.prepare(`UPDATE keys SET ${sets.join(',')} WHERE id=?`).bind(...vals).run();
+        }
+        await secEvent(env, req, 'admin_key_updated', 'admin', `provider=${finalProvider} id=${id}`);
         return json({ ok: true });
       }
-      if (m === 'DELETE') { await env.DB.prepare('DELETE FROM keys WHERE id=?').bind(id).run(); await secEvent(env, req, 'admin_key_deleted', 'admin', `id=${id}`); return json({ ok: true }); }
+      if (m === 'DELETE') {
+        await env.DB.prepare('DELETE FROM keys WHERE id=?').bind(id).run();
+        await secEvent(env, req, 'admin_key_deleted', 'admin', `id=${id}`);
+        return json({ ok: true });
+      }
     }
     return json({ error: 'not found' }, 404);
   }
@@ -2044,4 +2121,4 @@ export default {
 };
 
 // Exported only for the local Node test suite; it does not add a public HTTP route.
-export { okBase, isTelegramBotTokenFormat, BUILD_ID };
+export { okBase, okEndpointPath, isTelegramBotTokenFormat, BUILD_ID };
