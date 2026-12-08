@@ -40,7 +40,7 @@ async function api(path, method = 'GET', body) {
   if (r.status === 401 && path !== 'login') showLogin();
   return { ok: r.ok, status: r.status, ...j };
 }
-function showLogin() { hideBoot(); $('panel').hidden = true; $('login').hidden = false; setTimeout(() => $('pw').focus(), 50); }
+function showLogin() { $('modalRoot').replaceChildren(); hideBoot(); $('panel').hidden = true; $('login').hidden = false; setTimeout(() => $('pw').focus(), 50); }
 function showPanel() { hideBoot(); $('login').hidden = true; $('panel').hidden = false; }
 
 // ---------- tabs ----------
@@ -173,7 +173,7 @@ async function loadKeys() {
       <div class="mut" style="margin-top:7px;direction:ltr;text-align:left;overflow-wrap:anywhere">${esc(url || 'آدرس پیش‌فرض سرویس')}</div>
       <div class="mut" style="margin-top:6px">اولویت ${fa(k.priority)} · Timeout ${fa(timeout)} ثانیه · تلاش مجدد ${fa(k.retry_count ?? 1)} · ${k.json_mode ? 'JSON Mode روشن' : 'JSON Mode خاموش'}</div>
       <div class="mut" style="margin-top:4px">موفق: ${fa(k.ok)} · ناموفق: ${fa(k.fail)}${k.last_used ? ` · آخرین استفاده: ${fmtDate(k.last_used)}` : ''}</div>${k.last_error ? `<div class="err">${esc(k.last_error)}</div>` : ''}
-      <div class="acts"><button class="sec sm" data-a="test" data-id="${esc(k.id)}">تست اتصال</button><button class="sec sm" data-a="edit" data-id="${esc(k.id)}">ویرایش تنظیمات</button><button class="sec sm" data-a="toggle" data-id="${esc(k.id)}" data-en="${k.enabled ? '1' : '0'}">${k.enabled ? 'غیرفعال‌کردن' : 'فعال‌کردن'}</button><button class="bad sm" data-a="del" data-id="${esc(k.id)}">حذف</button></div></div>`;
+      <div class="acts"><button class="sec sm" data-a="reveal" data-id="${esc(k.id)}" aria-label="نمایش کلید کامل API">👁 نمایش کلید</button><button class="sec sm" data-a="test" data-id="${esc(k.id)}">تست اتصال</button><button class="sec sm" data-a="edit" data-id="${esc(k.id)}">ویرایش تنظیمات</button><button class="sec sm" data-a="toggle" data-id="${esc(k.id)}" data-en="${k.enabled ? '1' : '0'}">${k.enabled ? 'غیرفعال‌کردن' : 'فعال‌کردن'}</button><button class="bad sm" data-a="del" data-id="${esc(k.id)}">حذف</button></div></div>`;
   }).join('');
 }
 function keyFormValues(root) {
@@ -215,9 +215,42 @@ function keyEditor(k = null) {
       };
     });
 }
+function revealKey(k) {
+  modal(`<h2>نمایش کلید API</h2><p class="sub">${esc(k.label)} — برای نمایش کلید کامل، رمز مدیریت را وارد کن.</p>
+    <label for="revealPassword">رمز مدیریت</label><input id="revealPassword" type="password" autocomplete="current-password" dir="ltr">
+    <div id="revealResult" hidden><label for="revealedKey">کلید کامل (نمایش ۳۰ ثانیه)</label><input id="revealedKey" type="text" readonly dir="ltr" autocomplete="off" spellcheck="false"></div>
+    <div class="acts"><button id="revealSubmit">نمایش</button><button class="sec" id="revealCopy" hidden>کپی کلید</button><button class="sec" id="revealClose">بستن / مخفی‌کردن</button></div><p id="revealMsg" class="mut" role="status"></p>`, (el, done) => {
+    const pw = el.querySelector('#revealPassword'), field = el.querySelector('#revealedKey'), submit = el.querySelector('#revealSubmit'), copy = el.querySelector('#revealCopy'), msg = el.querySelector('#revealMsg');
+    let timer, closed = false;
+    const clear = () => { closed = true; clearTimeout(timer); pw.value = ''; field.value = ''; document.removeEventListener('visibilitychange', onVisibility); window.removeEventListener('pagehide', clear); };
+    const close = () => { clear(); if (el.isConnected) done(); };
+    const onVisibility = () => { if (document.hidden) close(); };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', clear, { once: true });
+    el.addEventListener('mousedown', (e) => { if (e.target === el) clear(); });
+    el.querySelector('#revealClose').onclick = close;
+    copy.onclick = () => { if (field.value) copyText(field.value); };
+    submit.onclick = async () => {
+      if (!pw.value) { msg.textContent = 'رمز مدیریت را وارد کن.'; return; }
+      submit.disabled = true;
+      const pending = api(`keys/${k.id}/reveal`, 'POST', { password: pw.value });
+      pw.value = '';
+      const r = await pending;
+      if (closed || !el.isConnected) { clear(); return; }
+      if (!r.ok || typeof r.key !== 'string') { msg.textContent = r.error || 'نمایش کلید ناموفق بود.'; submit.disabled = false; return; }
+      field.value = r.key; r.key = ''; pw.disabled = true; submit.hidden = true; copy.hidden = false;
+      el.querySelector('#revealResult').hidden = false; msg.textContent = 'کلید پس از ۳۰ ثانیه مخفی می‌شود؛ محتوای کپی‌شده در کلیپ‌بورد باقی می‌ماند.';
+      timer = setTimeout(close, 30000);
+    };
+    pw.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !submit.disabled) submit.click(); if (e.key === 'Escape') close(); });
+    el.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+    pw.focus();
+  });
+}
 $('keys').addEventListener('click', async (e) => {
   const b = e.target.closest('button'); if (!b) return;
   const id = b.dataset.id, a = b.dataset.a, k = apiKeys.find((x) => x.id === id); if (!k) return;
+  if (a === 'reveal') { revealKey(k); return; }
   if (a === 'edit') { keyEditor(k); return; }
   if (a === 'test') {
     b.disabled = true; b.textContent = 'در حال تست…';

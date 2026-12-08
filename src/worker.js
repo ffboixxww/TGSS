@@ -712,7 +712,7 @@ function isTelegramBotTokenFormat(token) {
   return /^[0-9]{5,}:[A-Za-z0-9_-]{20,}$/.test(String(token ?? '').trim());
 }
 // Identifies the code that is really deployed (shown in the admin panel and GET /api/admin/settings).
-const BUILD_ID = 'tgss-2026-12-08-api-admin-v1';
+const BUILD_ID = 'tgss-2026-12-08-api-admin-v2';
 const BOT_USERNAME_RE = /^[A-Za-z0-9_]{5,32}$/;
 // Single source of truth for "is the pack bot configured?". Offline only (no Telegram call):
 // encrypted token row exists, ENC_KEY decrypts it, the token format is valid, username is valid.
@@ -1959,6 +1959,29 @@ async function handle(req, env) {
         .bind(id, str(b.label || b.provider, 60), b.provider, str(b.model, 120), str(b.base_url, 200), str(b.endpoint_path || '', 180), await encrypt(env, secret, 'api-key'), secret.slice(-4), (b.priority === undefined ? 10 : Number(b.priority)), timeout, retries, b.json_mode === false ? 0 : 1, now()).run();
       await secEvent(env, req, 'admin_key_added', 'admin', `provider=${b.provider} label=${str(b.label || b.provider, 60)}`);
       return json({ id });
+    }
+    // Deliberate exception to masked listings: one key, recent password proof, same-origin POST.
+    const reveal = /^\/api\/admin\/keys\/([a-f0-9]{32})\/reveal$/.exec(path);
+    if (reveal && m === 'POST') {
+      const id = reveal[1];
+      const limits = ['keyreveal:ip:' + ip(req), 'keyreveal:all'];
+      if (await rlHit(env, limits[0], 900) > 8 || await rlHit(env, limits[1], 900) > 30)
+        return json({ error: 'تعداد درخواست زیاد است؛ بعداً تلاش کن.' }, 429);
+      const b = await readJson(req, 2000);
+      if (typeof b.password !== 'string' || !(await secretEq(b.password, env.ADMIN_PASSWORD))) {
+        await secEvent(env, req, 'admin_key_reveal_denied', 'admin', `id=${id}`);
+        return json({ error: 'رمز مدیریت اشتباه است.' }, 403);
+      }
+      // Successful password checks do not consume the failed-attempt budget.
+      for (const limit of limits) await rlRefund(env, limit);
+      if (!(await rateLimit(env, 'keyreveal:success', 60, 900))) return json({ error: 'تعداد نمایش کلید زیاد است.' }, 429);
+      const row = await env.DB.prepare('SELECT * FROM keys WHERE id=?').bind(id).first();
+      if (!row) return json({ error: 'اتصال پیدا نشد.' }, 404);
+      let key;
+      try { key = await decrypt(env, row.key_enc, 'api-key'); }
+      catch { return json({ error: 'رمزگشایی ناموفق بود؛ ENC_KEY را بررسی کن.' }, 503); }
+      await secEvent(env, req, 'admin_key_revealed', 'admin', `id=${id}`);
+      return json({ key }, 200, { 'cache-control': 'private, no-store', 'pragma': 'no-cache' });
     }
     mm = /^\/api\/admin\/keys\/([a-f0-9]{32})(\/test)?$/.exec(path);
     if (mm) {

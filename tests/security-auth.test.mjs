@@ -45,7 +45,7 @@ test('every admin API rejects anonymous callers, ordinary users and look-alike c
   const probes = [
     ['GET', '/api/admin/settings'], ['POST', '/api/admin/settings', {}], ['GET', '/api/admin/users'], ['POST', '/api/admin/users', { username: 'evil01', password: 'xxxxxxxx' }],
     ['PUT', `/api/admin/users/${id}`, {}], ['DELETE', `/api/admin/users/${id}`], ['POST', `/api/admin/users/${id}/renew`, {}], ['POST', `/api/admin/users/${id}/revoke`, {}],
-    ['GET', '/api/admin/keys'], ['POST', '/api/admin/keys', {}], ['PUT', `/api/admin/keys/${id}`, {}], ['DELETE', `/api/admin/keys/${id}`], ['POST', `/api/admin/keys/${id}/test`, {}],
+    ['GET', '/api/admin/keys'], ['POST', '/api/admin/keys', {}], ['PUT', `/api/admin/keys/${id}`, {}], ['DELETE', `/api/admin/keys/${id}`], ['POST', `/api/admin/keys/${id}/test`, {}], ['POST', `/api/admin/keys/${id}/reveal`, { password: env.ADMIN_PASSWORD }],
     ['GET', '/api/admin/security-events'], ['POST', '/api/admin/sessions/revoke', { scope: 'all' }], ['POST', '/api/admin/crypto/reencrypt', {}], ['POST', '/api/admin/logout', {}],
   ];
   const userAsAdmin = user.cookie.replace('__Host-usr=', '__Host-adm=');   // user's real token presented under the admin cookie name

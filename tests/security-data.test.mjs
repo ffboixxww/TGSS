@@ -41,7 +41,7 @@ async function addKey(extra = {}, e = env) {
 }
 const keyRow = (id) => sql.prepare('SELECT * FROM keys WHERE id=?').get(id);
 
-test('API keys, bot token, ENC_KEY and password hashes never appear in any response', async () => {
+test('API keys, bot token, ENC_KEY and password hashes never appear in ordinary responses', async () => {
   const k = await addKey();
   assert.equal(k.status, 200);
   assert.deepEqual(Object.keys(k.j), ['id']);
@@ -511,4 +511,29 @@ test('custom API endpoint paths cannot override the host or inject query strings
     const result = await addKey({ provider: 'openai-compatible', base_url: 'https://gateway.example-provider.com/v1', endpoint_path });
     assert.equal(result.status, 400, endpoint_path);
   }
+});
+
+
+test('explicit reveal requires admin session, same-origin and password; returns only selected key without caching or logging', async () => {
+  const secret = 'sk-test-REVEAL-123456789012345';
+  const k = await addKey({ key: secret });
+  const path = `/api/admin/keys/${k.j.id}/reveal`;
+  const reveal = (cookie, password, headers = {}) => call(path, { method: 'POST', cookie, body: { password }, headers: { 'cf-connecting-ip': nextIp(), ...headers } });
+  assert.equal((await reveal(undefined, env.ADMIN_PASSWORD)).status, 401);
+  assert.equal((await reveal(s.cookie, env.ADMIN_PASSWORD)).status, 401);
+  assert.equal((await reveal(s.admCookie, 'wrong')).status, 403);
+  assert.equal((await reveal(s.admCookie, env.ADMIN_PASSWORD, { origin: 'https://evil.example' })).status, 403);
+  assert.equal((await call(path, { cookie: s.admCookie })).status, 404);
+  const req = new Request('https://x.test' + path, { method: 'POST', headers: { origin: 'https://x.test', cookie: s.admCookie, 'content-type': 'application/json', 'cf-connecting-ip': nextIp() }, body: JSON.stringify({ password: env.ADMIN_PASSWORD }) });
+  const res = await worker_.fetch(req, env);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('cache-control'), /no-store/);
+  assert.deepEqual(await res.json(), { key: secret });
+  const listed = await call('/api/admin/keys', { cookie: s.admCookie });
+  assert.ok(!JSON.stringify(listed.j).includes(secret));
+  const events = await call('/api/admin/security-events', { cookie: s.admCookie });
+  assert.ok(events.j.events.some(e => e.type === 'admin_key_revealed' && e.detail.includes(k.j.id)));
+  assert.ok(!JSON.stringify(events.j).includes(secret));
+  assert.ok(!logged.join('\n').includes(secret));
+  assert.ok(!keyRow(k.j.id).key_enc.includes(secret));
 });
